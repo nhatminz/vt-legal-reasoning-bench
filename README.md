@@ -21,7 +21,7 @@ python3.12 -m venv .venv
 .venv/bin/python -m pytest
 ```
 
-Scripts xác định `CODE_ROOT` từ vị trí của chính script. Chúng ưu tiên Python trong `CODE_ROOT/.venv` nếu có. Đặt `PYTHON_BIN` để dùng Python của một môi trường khác đã cài package. Có thể gọi bất kỳ script nào bằng đường dẫn tuyệt đối từ một working directory khác.
+Scripts xác định `CODE_ROOT` từ vị trí của chính script và nạp package trực tiếp từ checkout. Chúng chọn Python theo thứ tự `PYTHON_BIN`, `VIRTUAL_ENV/bin/python`, `CODE_ROOT/.venv/bin/python` rồi `python3` trên `PATH`. Python được chọn cần có các dependency trong `pyproject.toml`. Có thể gọi bất kỳ script nào bằng đường dẫn tuyệt đối từ một working directory khác.
 
 `BENCHMARK_ROOT` mặc định là `/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench`. Đây là thư mục runtime. Dữ liệu được mở ở chế độ chỉ đọc.
 

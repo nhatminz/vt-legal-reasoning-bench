@@ -28,8 +28,4 @@ export API_TIMEOUT_SECONDS="${API_TIMEOUT_SECONDS:-1800}"
 export API_MAX_RETRIES="${API_MAX_RETRIES:-3}"
 export RETRY_BACKOFF_SECONDS="${RETRY_BACKOFF_SECONDS:-2}"
 
-python_default=python3
-if [[ -x "${CODE_ROOT}/.venv/bin/python" ]]; then
-  python_default="${CODE_ROOT}/.venv/bin/python"
-fi
-exec "${PYTHON_BIN:-${python_default}}" -m mcq_issue
+exec bash "${CODE_ROOT}/scripts/_run_module.sh" mcq_issue

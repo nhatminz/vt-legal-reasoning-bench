@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -62,6 +63,35 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     assert dispatched[-1] == "10"
     if task == "e2e":
         assert dispatched[6] == str(tmp_path / "external") and dispatched[8] == "irac"
+
+
+def test_e2e_finds_checkout_sources_with_an_active_external_venv(tmp_path):
+    active_env = tmp_path / "active venv"
+    executable = active_env / "bin/python"
+    executable.parent.mkdir(parents=True)
+    executable.write_text(
+        """#!/bin/bash
+exec "$PROBE_PYTHON" -S -c '
+from importlib.util import find_spec
+from pathlib import Path
+import os
+import sys
+
+assert sys.argv[1:] == ["-m", "e2e_evaluation"]
+root = Path(os.environ["CHECKOUT"])
+for module in ("e2e_evaluation", "legal_conclusion_evaluation", "shared"):
+    assert Path(find_spec(module).origin).is_relative_to(root)
+print("checkout sources found")
+' "$@"
+""",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    result = subprocess.check_output(
+        ["bash", str(ROOT / "e2e/scripts/evaluate_e2e.sh")], cwd=tmp_path, text=True,
+        env={"VIRTUAL_ENV": str(active_env), "PROBE_PYTHON": sys.executable, "CHECKOUT": str(ROOT)},
+    )
+    assert result.strip() == "checkout sources found"
 
 
 @pytest.mark.parametrize(("value", "match"), [
