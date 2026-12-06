@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import replace
+
+import httpx
+import pytest
+
+from legal_conclusion_evaluation.pipeline import load_config, run
+from shared.evaluation.storage import atomic_jsonl, read_hashed_jsonl
+
+
+def case(index, *, serialized=False):
+    visible = {
+        "facts_clean": f"Vụ việc {index}.", "issues": ["Nghĩa vụ trả nợ"],
+        "rules": [{"law_str": "Luật", "citation_str": None, "context_text": "Quy định",
+                   "rule_metadata": "PRIVATE_RULE_METADATA"}],
+        "application": "Khoản vay đến hạn.", "metadata": "PRIVATE_INPUT_METADATA",
+    }
+    return {
+        "doc_name": f"doc-{index}", "category": "Civil" if index < 4 else "Criminal",
+        "input": json.dumps(visible, ensure_ascii=False) if serialized else visible,
+        "expected_answer": "PRIVATE_EXPECTED_ANSWER",
+        "rubrics": {"criteria": [{"criterion_id": "C1", "description": "PRIVATE_CRITERION", "evidence": "evidence"}]},
+    }
+
+
+def completion(text, *, finish="stop", reason="PRIVATE_REASONING"):
+    return httpx.Response(200, json={"choices": [{"message": {"content": text, "reasoning_content": reason},
+                                                "finish_reason": finish}]},
+                          headers={"x-request-id": "test-response"})
+
+
+def labels(score, *, explanation="Bài làm đã xác định nghĩa vụ."):
+    return json.dumps({"criterion_scores": [{
+        "criterion_id": "C1", "score": score, "explanation": explanation,
+        "reference_problem": "Tham chiếu thiếu dữ liệu." if score is None else None,
+    }]})
+
+
+def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [case(index, serialized=index % 2 == 0) for index in range(7)])
+    config = load_config({
+        "INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "out"), "RUN_ID": "test",
+        "BATCH_SIZE": "4", "LIMIT": "6", "GENERATOR_CONCURRENCY": "2", "JUDGE_CONCURRENCY": "3",
+        "API_MAX_RETRIES": "2", "RETRY_BACKOFF_SECONDS": "0",
+        "GENERATOR_MAX_OUTPUT_TOKENS": "80", "JUDGE_MAX_OUTPUT_TOKENS": "120",
+        "GENERATOR_THINKING_MODE": "qwen3_on", "JUDGE_REASONING_EFFORT": "25",
+        "GENERATOR_API_KEY": "private-generator-key", "JUDGE_API_KEY": "private-judge-key",
+    })
+    active = {"generator": 0, "judge": 0}
+    peak = dict(active)
+    generator_calls, judge_calls = [], []
+    case_facts = {f"Vụ việc {index}.": index for index in range(7)}
+
+    async def measure(role):
+        active[role] += 1
+        peak[role] = max(peak[role], active[role])
+        await asyncio.sleep(0.01)
+        active[role] -= 1
+
+    async def generator(request):
+        await measure("generator")
+        payload = json.loads(request.content)
+        assert payload["max_tokens"] == 80
+        assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+        message = payload["messages"][1]["content"]
+        assert "PRIVATE" not in message and "doc-" not in message
+        values = json.loads(message)
+        assert set(values) == {"facts_clean", "issues", "rules", "application"}
+        n = case_facts[values["facts_clean"]]
+        generator_calls.append(n)
+        if n == 4:
+            return httpx.Response(400, json={"error": {"message": "Maximum model context exceeded private-generator-key"}})
+        if n == 0 and generator_calls.count(n) == 1:
+            return httpx.Response(429, headers={"retry-after": "0"})
+        if n == 0 and generator_calls.count(n) == 2:
+            return httpx.Response(200, content=b'{"choices": []}')
+        return completion("Bên vay phải trả tiền.")
+
+    async def judge(request):
+        await measure("judge")
+        body = json.loads(request.content)
+        assert body["max_tokens"] == 120
+        assert body["chat_template_kwargs"] == {"thinking": True, "reasoning_effort": 25}
+        assert "PRIVATE_REASONING" not in body["messages"][1]["content"]
+        payload = json.loads(body["messages"][1]["content"])
+        assert payload["expected_answer"] == "PRIVATE_EXPECTED_ANSWER" and payload["model_answer"] == "Bên vay phải trả tiền."
+        n = case_facts[payload["input"]["facts_clean"]]
+        judge_calls.append(n)
+        if n == 3:
+            return completion(labels(None))
+        if n == 5 and judge_calls.count(n) == 1:
+            return completion("JSON hỏng private-judge-key")
+        if n == 5:
+            assert "Phản hồi trước chưa hợp lệ" in body["messages"][0]["content"]
+        return completion(labels(n % 3))
+
+    summary = asyncio.run(run(config, generator_transport=httpx.MockTransport(generator),
+                              judge_transport=httpx.MockTransport(judge)))
+    assert peak == {"generator": 2, "judge": 3}
+    assert generator_calls.count(0) == 3 and generator_calls.count(4) == 1 and 6 not in generator_calls
+    assert 4 not in judge_calls and judge_calls.count(5) == 2
+    assert summary["conclusion_score"] == pytest.approx(0.625)
+    assert summary["score_denominator"] == 4 and summary["score_coverage"] == pytest.approx(4 / 6)
+    assert summary["needs_review_count"] == summary["failed_count"] == 1
+    assert summary["evaluation_metric"] == "cmdrs_v1"
+    context_failure, = summary["failures"]
+    assert context_failure["error_type"] == "context_overflow"
+    errors, _ = read_hashed_jsonl(config.run_dir / "errors.jsonl")
+    assert "invalid_judge_json" in json.dumps(errors) and "malformed_envelope" in json.dumps(errors)
+    for artifact in config.run_dir.iterdir():
+        if artifact.is_file():
+            assert b"private-generator-key" not in artifact.read_bytes()
+            assert b"private-judge-key" not in artifact.read_bytes()
+
+    pending = config.run_dir / "generations.jsonl"
+    with pending.open("ab") as stream:
+        stream.write(b'{"broken":')
+    used = []
+
+    def resume_generator(request):
+        used.append(json.loads(request.content)["messages"][1]["content"])
+        return completion("Bên vay phải trả tiền.")
+
+    resumed = asyncio.run(run(replace(config, resume=True), generator_transport=httpx.MockTransport(resume_generator),
+                              judge_transport=httpx.MockTransport(judge)))
+    assert len(used) == 1 and "Vụ việc 4." in used[0]
+    assert resumed["failed_count"] == 0 and resumed["score_denominator"] == 5
+    assert len(list(config.run_dir.glob("generations.jsonl.torn-tail.*.bak"))) == 1
+
+
+def test_conclusion_rejudge_rejects_tampered_final_answer(tmp_path):
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [case(0)])
+    config = load_config({"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "out"), "RUN_ID": "full"})
+    asyncio.run(run(config, generator_transport=httpx.MockTransport(lambda _: completion("Trả tiền.")),
+                    judge_transport=httpx.MockTransport(lambda _: completion(labels(2)))))
+    generation = config.run_dir / "generations.jsonl"
+    rows, _ = read_hashed_jsonl(generation)
+    rows[0]["raw_response"] = "Bản làm đã bị đổi"
+    atomic_jsonl(generation, rows)
+    with pytest.raises(ValueError, match="Generation hash mismatch"):
+        asyncio.run(run(replace(config, generator=None, mode="judge-only", run_id="again", generation_path=generation),
+                        judge_transport=httpx.MockTransport(lambda _: pytest.fail("Source validation must precede API"))))
+
+
+def test_validate_only_rejects_incomplete_utf8_beyond_limit(tmp_path):
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [case(0)])
+    with path.open("ab") as stream:
+        stream.write(b'{"doc_name":"\xc4')
+    original = path.read_bytes()
+    config = load_config({"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "runs"),
+                          "MODE": "validate-only", "LIMIT": "1"})
+    with pytest.raises(ValueError, match="input.jsonl:2:.*utf-8"):
+        asyncio.run(run(config))
+    assert path.read_bytes() == original
+    assert not config.run_dir.exists()

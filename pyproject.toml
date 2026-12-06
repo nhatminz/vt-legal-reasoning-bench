@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vt-legal-reasoning-bench"
+version = "0.1.0"
+description = "Evaluation for Vietnamese judicial reasoning"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx>=0.27,<1",
+    "tqdm>=4.66,<5",
+    "jsonschema>=4.18,<5",
+    "numpy>=1.24,<3",
+    "faiss-cpu>=1.7.4,<2",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[tool.setuptools]
+packages = [
+    "shared", "shared.evaluation", "shared.legal_harness",
+    "mcq_issue", "legal_application", "legal_conclusion_evaluation", "e2e_evaluation",
+]
+
+[tool.setuptools.package-dir]
+mcq_issue = "MCQIssue/src/mcq_issue"
+legal_application = "LegalApplication/src/legal_application"
+legal_conclusion_evaluation = "LegalConclusion/src/legal_conclusion_evaluation"
+e2e_evaluation = "e2e/src/e2e_evaluation"
+
+[tool.setuptools.package-data]
+mcq_issue = ["prompts/*.txt"]
+legal_application = ["prompts/*.txt", "schemas/*.json"]
+legal_conclusion_evaluation = ["prompts/*.txt", "schemas/*.json"]
+e2e_evaluation = ["prompts/*.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["MCQIssue/tests", "LegalApplication/tests", "LegalConclusion/tests", "e2e/tests", "tests"]
+pythonpath = [".", "MCQIssue/src", "LegalApplication/src", "LegalConclusion/src", "e2e/src"]
+addopts = "--import-mode=importlib"

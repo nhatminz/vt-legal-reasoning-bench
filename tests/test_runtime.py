@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from e2e_evaluation.config import E2EConfig
+from legal_application.pipeline import load_config as application_config
+from legal_conclusion_evaluation.pipeline import load_config as conclusion_config
+from mcq_issue.config import Config as IssueConfig
+from shared.evaluation.config import BENCHMARK_ROOT, Endpoint
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = {
+    "issue": ("MCQIssue", "evaluate_mcq.sh", "mcq_issue", "mcq.jsonl"),
+    "application": ("LegalApplication", "run_application.sh", "legal_application", "rule_application_latest.jsonl"),
+    "conclusion": ("LegalConclusion", "evaluate_conclusion.sh", "legal_conclusion_evaluation", "rule_conclusion_latest.jsonl"),
+    "e2e": ("e2e", "evaluate_e2e.sh", "e2e_evaluation", "e2e_latest.jsonl"),
+}
+
+
+@pytest.mark.parametrize("task", SCRIPTS)
+def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_path):
+    project, script, module, filename = SCRIPTS[task]
+    loaders = {"issue": IssueConfig.from_env, "application": application_config,
+               "conclusion": conclusion_config, "e2e": lambda env: E2EConfig.from_env(env).run}
+    direct = loaders[task]({})
+    assert direct.input_path == BENCHMARK_ROOT / project / "input" / filename
+    expected_output = BENCHMARK_ROOT / project / "outputs"
+    if task == "e2e":
+        expected_output /= "free"
+    assert direct.run_dir.parent == expected_output
+
+    probe = tmp_path / "python probe"
+    probe.write_text(
+        '#!/bin/bash\n'
+        'printf "%s\\n" "$@" "$BENCHMARK_ROOT" "$PROJECT_ROOT" "$INPUT_JSONL" "$OUTPUT_DIR" '
+        '"${CORPUS_DIR-unset}" "${JUDGE_MODEL-unset}" "${E2E_STRATEGY-unset}" "$LIMIT"\n',
+        encoding="utf-8",
+    )
+    probe.chmod(0o755)
+    defaults = subprocess.check_output(
+        ["bash", str(ROOT / project / "scripts" / script)], cwd=tmp_path, text=True, env={"PYTHON_BIN": str(probe)},
+    ).splitlines()
+    assert defaults[:6] == ["-m", module, str(BENCHMARK_ROOT), str(BENCHMARK_ROOT / project),
+                            str(direct.input_path), str(expected_output)]
+    assert (defaults[7] == "unset") is (task == "issue")
+    if task == "e2e":
+        assert defaults[6] == str(BENCHMARK_ROOT / "e2e/input/vietnamese-legal-corpus")
+        assert defaults[8] == "free"
+
+    benchmark = tmp_path / "benchmark"
+    input_path, output = tmp_path / "selected.jsonl", tmp_path / "custom outputs"
+    dispatched = subprocess.check_output(
+        ["bash", str(ROOT / "scripts/evaluate.sh"), task], cwd=tmp_path, text=True,
+        env={"PYTHON_BIN": str(probe), "BENCHMARK_ROOT": str(benchmark), "INPUT_JSONL": str(input_path),
+             "OUTPUT_DIR": str(output), "LIMIT": "10", "E2E_STRATEGY": "irac", "CORPUS_DIR": str(tmp_path / "external")},
+    ).splitlines()
+    assert dispatched[2:6] == [str(benchmark), str(benchmark / project), str(input_path), str(output)]
+    assert dispatched[-1] == "10"
+    if task == "e2e":
+        assert dispatched[6] == str(tmp_path / "external") and dispatched[8] == "irac"
+
+
+@pytest.mark.parametrize(("value", "match"), [
+    ('{"messages":[]}', "cannot override"),
+    ('{"base_url":"https://example.test/v1"}', "cannot override"),
+    ('{"tools":[]}', "cannot override"),
+    ('{"truncate_prompt_tokens":10}', "cannot override"),
+    ('{"response_format":{"type":"json_object"}}', "cannot override"),
+    ('{"chat_template_kwargs":{"enable_thinking":"false"}}', "JSON boolean"),
+    ('{"chat_template_kwargs":{"thinking":false}}', "incompatible"),
+    ('{"chat_template_kwargs":{"reasoning_effort":101}}', "budget"),
+    ('{"x":{"api_key":"key"}}', "credentials"),
+    ('{"x":NaN}', "valid JSON"),
+    ('{"x":1,"x":2}', "valid JSON"),
+    ("[]", "JSON object"),
+])
+def test_generator_extra_body_rejects_invalid_or_reserved_fields(value, match):
+    with pytest.raises(ValueError, match=match):
+        E2EConfig.from_env({"GENERATOR_EXTRA_BODY": value})
+
+
+def test_independent_thinking_and_shapes():
+    options = {
+        "GENERATOR_MODEL": "DeepSeek-V4",
+        "GENERATOR_REASONING_EFFORT": "49",
+        "GENERATOR_EXTRA_BODY": '{"chat_template_kwargs":{"preserve_think":true},"temperature":0}',
+        "JUDGE_MODEL": "Qwen3",
+        "JUDGE_THINKING_MODE": "qwen3_off",
+        "JUDGE_EXTRA_BODY": '{"response_format":{"type":"json_object"},"seed":20}',
+    }
+    parsed = E2EConfig.from_env(options)
+    assert parsed.run.generator.parameters == {
+        "chat_template_kwargs": {"thinking": True, "reasoning_effort": 49, "preserve_think": True},
+        "temperature": 0,
+    }
+    assert parsed.run.judge.parameters == {"chat_template_kwargs": {"enable_thinking": False}, "seed": 20}
+    assert parsed.run.judge.response_format == "json_object"
+    assert "api_key" not in json.dumps(parsed.run.generator.request_settings())
+    with pytest.raises(ValueError, match="conflicts"):
+        E2EConfig.from_env({**options, "JUDGE_RESPONSE_FORMAT": "json_schema"})
+    with pytest.raises(ValueError, match="conflicts"):
+        E2EConfig.from_env({**options, "GENERATOR_EXTRA_BODY": '{"chat_template_kwargs":{"thinking":true}}'})
+    with pytest.raises(ValueError, match="credentials"):
+        Endpoint.from_env({"GENERATOR_API_KEY": "test-secret-key",
+                           "GENERATOR_EXTRA_BODY": '{"metadata":"test-secret-key"}'}, "GENERATOR", "e2e")
+
+
+def test_embedding_alias_requires_same_index_model():
+    source = "nvidia/Nemotron-3-Embed-8B-BF16"
+    assert E2EConfig.from_env({}).served_embedding_model(source) == source
+    with pytest.raises(ValueError, match="differs"):
+        E2EConfig.from_env({"EMBEDDING_MODEL": "different"}).served_embedding_model(source)
+    with pytest.raises(ValueError, match="does not match"):
+        E2EConfig.from_env({"EMBEDDING_MODEL": "alias", "EMBEDDING_INDEX_MODEL": "another"}).served_embedding_model(source)
+    assert E2EConfig.from_env({"EMBEDDING_MODEL": "alias", "EMBEDDING_INDEX_MODEL": source}).served_embedding_model(source) == "alias"
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("E2E_STRATEGY", "wrong"), ("WORKERS", "65"), ("SEARCH_THREADS", "9"),
+    ("CONTEXT_WINDOW", "4096"), ("VERBOSITY", "2"), ("GENERATOR_REASONING_FIELD", "guess"),
+])
+def test_e2e_execution_config(key, value):
+    with pytest.raises(ValueError, match=key):
+        E2EConfig.from_env({key: value})

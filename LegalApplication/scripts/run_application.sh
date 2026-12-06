@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CODE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+export BENCHMARK_ROOT="${BENCHMARK_ROOT:-/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench}"
+export PROJECT_ROOT="${PROJECT_ROOT:-${BENCHMARK_ROOT}/LegalApplication}"
+export INPUT_JSONL="${INPUT_JSONL:-${PROJECT_ROOT}/input/rule_application_latest.jsonl}"
+export OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_ROOT}/outputs}"
+
+export GENERATOR_BASE_URL="${GENERATOR_BASE_URL:-http://127.0.0.1:8001/v1}"
+export GENERATOR_MODEL="${GENERATOR_MODEL:-Qwen/Qwen3-4B}"
+export GENERATOR_API_KEY="${GENERATOR_API_KEY:-EMPTY}"
+export GENERATOR_THINKING_MODE="${GENERATOR_THINKING_MODE:-}"
+export GENERATOR_REASONING_EFFORT="${GENERATOR_REASONING_EFFORT:-}"
+export GENERATOR_MAX_OUTPUT_TOKENS="${GENERATOR_MAX_OUTPUT_TOKENS:-${MAX_OUTPUT_TOKENS:-32768}}"
+export GENERATOR_EXTRA_BODY="${GENERATOR_EXTRA_BODY:-}"
+export GENERATOR_CONCURRENCY="${GENERATOR_CONCURRENCY:-100}"
+
+export JUDGE_BASE_URL="${JUDGE_BASE_URL:-http://172.29.62.173:8000/v1}"
+export JUDGE_MODEL="${JUDGE_MODEL:-DeepSeek-V4.1-Flash-1017}"
+export JUDGE_API_KEY="${JUDGE_API_KEY:-EMPTY}"
+export JUDGE_THINKING_MODE="${JUDGE_THINKING_MODE:-}"
+export JUDGE_REASONING_EFFORT="${JUDGE_REASONING_EFFORT:-}"
+export JUDGE_MAX_OUTPUT_TOKENS="${JUDGE_MAX_OUTPUT_TOKENS:-${MAX_OUTPUT_TOKENS:-32768}}"
+export JUDGE_EXTRA_BODY="${JUDGE_EXTRA_BODY:-}"
+export JUDGE_RESPONSE_FORMAT="${JUDGE_RESPONSE_FORMAT:-}"
+export JUDGE_CONCURRENCY="${JUDGE_CONCURRENCY:-100}"
+export JUDGE_JSON_RETRIES="${JUDGE_JSON_RETRIES:-2}"
+
+export LIMIT="${LIMIT:-all}"
+export MODE="${MODE:-full}"
+export RUN_ID="${RUN_ID:-}"
+export RESUME="${RESUME:-0}"
+export EXPECTED_COUNT="${EXPECTED_COUNT:-}"
+export BATCH_SIZE="${BATCH_SIZE:-100}"
+export GENERATION_JSONL="${GENERATION_JSONL:-}"
+
+export API_TIMEOUT_SECONDS="${API_TIMEOUT_SECONDS:-1800}"
+export API_MAX_RETRIES="${API_MAX_RETRIES:-3}"
+export RETRY_BACKOFF_SECONDS="${RETRY_BACKOFF_SECONDS:-2}"
+
+python_default=python3
+if [[ -x "${CODE_ROOT}/.venv/bin/python" ]]; then
+  python_default="${CODE_ROOT}/.venv/bin/python"
+fi
+exec "${PYTHON_BIN:-${python_default}}" -m legal_application

@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import asyncio
+from contextlib import AsyncExitStack
+
+from tqdm import tqdm
+
+from .api import EvaluationClient, RequestFailure
+from .journal import JudgeJournal, check_expected_count, make_snapshot, read_source
+from .judging import JudgeProtocol, evaluate_sample
+from .storage import file_hash, prepare_run, run_lock
+from .workflow import bounded_map, run_log
+
+
+async def run_text(config, samples, digest: str, *, generator_messages, judge: JudgeProtocol, prompts: dict,
+                   implementation: str, metric: str, score_field: str, main_score: str, category_of=None,
+                   additional_identity=None, generator_transport=None, judge_transport=None) -> dict:
+    """Batch text-only generation and judging for the two rubric tasks."""
+    check_expected_count(config, len(samples))
+    source = read_source(config, samples, digest)
+    names = source.identity["selected_ids"] if source is not None else list(samples)
+    selected = {name: samples[name] for name in names[:config.limit]}
+    snapshot = make_snapshot(config, digest, len(samples), selected, source, metric=metric,
+                             implementation=implementation, prompts=prompts, schema=judge.schema,
+                             additional_identity=additional_identity)
+    prepare_run(config)
+    with run_lock(config.run_dir / ".run.lock"), run_log(config.run_dir / "run.log", config.task) as logger:
+        journal = JudgeJournal(config, selected, snapshot, source, logger, parse_evaluation=judge.parse,
+                               score_field=score_field, main_score=main_score, category_of=category_of)
+        logger.info("Run start id=%s mode=%s input=%d selected=%d fingerprint=%s",
+                    config.run_id, config.mode, len(samples), len(selected), snapshot["run_fingerprint"])
+        try:
+            if file_hash(config.input_path) != digest:
+                raise ValueError("Input dataset changed during validation")
+            if config.mode == "validate-only":
+                return journal.summarize("input_validated")
+            journal.import_generations()
+            journal.summarize("running")
+            await _execute(config, journal, generator_messages, judge, generator_transport, judge_transport)
+            if file_hash(config.input_path) != digest:
+                raise ValueError("Input dataset changed during evaluation")
+            if source is not None:
+                source.verify_unchanged()
+            result = journal.summarize("finished")
+            logger.info("Run end status=%s counts=%s", result["status"], result["counts"])
+            return result
+        except BaseException as exc:
+            status = "interrupted" if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) else "failed"
+            journal.summarize(status, fatal_error=None if status == "interrupted" else type(exc).__name__)
+            logger.error("Run ended status=%s event=%s", status, type(exc).__name__)
+            raise
+
+
+async def _execute(config, journal, generator_messages, protocol, generator_transport, judge_transport):
+    targets = list(journal.samples.values())
+    async with AsyncExitStack() as stack:
+        generator = None
+        if config.generator is not None:
+            generator = await stack.enter_async_context(
+                EvaluationClient(config, config.generator, "generation", journal.logger, generator_transport),
+            )
+        judge = await stack.enter_async_context(
+            EvaluationClient(config, config.judge, "evaluation", journal.logger, judge_transport),
+        )
+        gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="Generation",
+                                           position=0, unit="case", dynamic_ncols=True, disable=None)) if generator else None
+        judge_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.evaluations), desc="Judge",
+                                             position=1 if generator else 0, unit="case", dynamic_ncols=True, disable=None))
+
+        async def generate(sample):
+            try:
+                answer, _, calls = await generator.request(sample.doc_name, lambda _: generator_messages(sample))
+            except RequestFailure as exc:
+                journal.save_failure(sample, "generation", exc)
+            else:
+                journal.save_generation(sample, answer, calls)
+            gen_bar.set_postfix(saved=len(journal.generations), refresh=False)
+            gen_bar.update()
+
+        async def evaluate(sample):
+            await evaluate_sample(sample, journal, judge, protocol)
+            judge_bar.set_postfix(saved=len(journal.evaluations), refresh=False)
+            judge_bar.update()
+
+        for start in range(0, len(targets), config.batch_size):
+            batch = targets[start:start + config.batch_size]
+            if generator is not None:
+                await bounded_map([sample for sample in batch if sample.doc_name not in journal.generations],
+                                  config.generator.concurrency, generate)
+            await bounded_map([sample for sample in batch if sample.doc_name in journal.generations
+                               and sample.doc_name not in journal.evaluations], config.judge.concurrency, evaluate)
+            journal.summarize("running")
