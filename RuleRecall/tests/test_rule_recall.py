@@ -201,7 +201,7 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
 def test_dispatcher_validates_dataset_and_resolves_server_paths(tmp_path):
     default = RecallConfig.from_env({})
     project = BENCHMARK_ROOT / "RuleRecall"
-    assert default.input_path == project / "input/rule_recal_latest.jsonl"
+    assert default.input_path == project / "input/rule_recall_latest.jsonl"
     assert default.corpus_dir == project / "input/vietnamese-legal-corpus"
     assert default.output_dir == project / "outputs"
 

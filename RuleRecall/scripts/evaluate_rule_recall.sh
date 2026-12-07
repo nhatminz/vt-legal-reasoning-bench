@@ -4,7 +4,7 @@ set -euo pipefail
 CODE_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 export BENCHMARK_ROOT="${BENCHMARK_ROOT:-/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench}"
 export PROJECT_ROOT="${PROJECT_ROOT:-${BENCHMARK_ROOT}/RuleRecall}"
-export INPUT_JSONL="${INPUT_JSONL:-${PROJECT_ROOT}/input/rule_recal_latest.jsonl}"
+export INPUT_JSONL="${INPUT_JSONL:-${PROJECT_ROOT}/input/rule_recall_latest.jsonl}"
 export OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_ROOT}/outputs}"
 export CORPUS_DIR="${CORPUS_DIR:-${PROJECT_ROOT}/input/vietnamese-legal-corpus}"
 

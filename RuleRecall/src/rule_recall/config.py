@@ -10,7 +10,7 @@ from shared.evaluation.config import (
 from shared.legal_harness.config import AgentSettings
 
 TASK_NAME = "RuleRecall"
-DATASET_NAME = "rule_recal_latest.jsonl"
+DATASET_NAME = "rule_recall_latest.jsonl"
 
 
 @dataclass(frozen=True)

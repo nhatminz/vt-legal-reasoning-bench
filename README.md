@@ -30,7 +30,7 @@ Scripts xác định `CODE_ROOT` từ vị trí của chính script và nạp pa
 BENCHMARK_ROOT/
 ├── MCQIssue/input/mcq.jsonl
 ├── RuleRecall/input/
-│   ├── rule_recal_latest.jsonl
+│   ├── rule_recall_latest.jsonl
 │   └── vietnamese-legal-corpus/
 ├── LegalApplication/input/rule_application_latest.jsonl
 ├── LegalConclusion/input/rule_conclusion_latest.jsonl
@@ -94,7 +94,7 @@ LIMIT=all E2E_STRATEGY=irac bash e2e/scripts/evaluate_e2e.sh
 
 ## Rule Recall
 
-Dataset `RuleRecall/input/rule_recal_latest.jsonl` theo định dạng Lebench. Mỗi record có `id` hoặc `doc_name`, chuỗi `input` và mảng trích dẫn `expected_answer`. `category` và `difficulty` là metadata tùy chọn. Agent nhận `input` và có thể truy xuất corpus ở `RuleRecall/input/vietnamese-legal-corpus`. Agent nộp trích dẫn bằng `submit_rules`, ví dụ `Điều 114 Luật Tố tụng hành chính 2010`. Runner giữ tool nộp bài đến lượt `MAX_STEPS`.
+Dataset `RuleRecall/input/rule_recall_latest.jsonl` theo định dạng Lebench. Mỗi record có `id` hoặc `doc_name`, chuỗi `input` và mảng trích dẫn `expected_answer`. `category` và `difficulty` là metadata tùy chọn. Agent nhận `input` và có thể truy xuất corpus ở `RuleRecall/input/vietnamese-legal-corpus`. Agent nộp trích dẫn bằng `submit_rules`, ví dụ `Điều 114 Luật Tố tụng hành chính 2010`. Runner giữ tool nộp bài đến lượt `MAX_STEPS`.
 
 Scorer Lebench cho điểm cấp Điều và cấp văn bản theo phần thông tin có trong tham chiếu. Summary có macro và micro precision, recall, F1, số lượt gọi tool và thống kê theo category. `rule_recall_score` là alias của macro F1 cấp Điều. Theo cách tính của Lebench, case có tham chiếu hợp lệ mà agent chưa nộp được trích dẫn được chấm như nộp danh sách rỗng. Case thiếu tham chiếu có thể so khớp được ghi nhận riêng. `RESUME=1` tiếp tục các case còn thiếu và thử lại case gặp lỗi kỹ thuật.
 
