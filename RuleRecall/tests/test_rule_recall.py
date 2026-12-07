@@ -127,8 +127,10 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
             assert body["input"] == ["query: Luật Tố tụng hành chính"]
             return 200, {"data": [{"index": 0, "embedding": [1, 0]}]}
         assert url == "/v1/chat/completions"
+        assert body["max_tokens"] == 131072
         assert body["tools"] == TOOLS and body["tool_choice"] == "auto"
         messages = body["messages"]
+        assert "### 2.1. Các căn cứ thường lệ nằm ngoài phạm vi truy hồi" in messages[0]["content"]
         prompt = messages[1]["content"]
         assert prompt in [row["input"] for row in rows]
         encoded = json.dumps(body, ensure_ascii=False)

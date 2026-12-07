@@ -32,7 +32,9 @@ Có thể sử dụng các công cụ dưới đây khi hữu ích. **Không b�
 
 ## 4. Yêu cầu về câu trả lời cuối cùng
 
-Bạn chỉ nhận tình tiết thực tế của vụ án trong `facts_clean`. Dựa trên tình tiết và pháp luật có thể xác minh, đưa ra kết luận chung đầy đủ và nhất quán cho toàn vụ án. Bạn có thể truy xuất kho văn bản pháp luật bằng các công cụ trên để kiểm tra căn cứ. Bao phủ các quyết định và hệ quả pháp lý có căn cứ thực chất.
+Bạn giải bài toán Rule Conclusion trong pháp luật Việt Nam.
+
+Đầu vào là tình huống thực tế trong `facts_clean`. Tổng hợp thông tin từ toàn bộ tình huống và pháp luật có thể xác minh để đưa ra kết luận chung, đầy đủ và nhất quán cho toàn vụ án. Dùng các vấn đề pháp lý phát sinh từ tình tiết để định hướng. Hãy bao phủ các quyết định và hệ quả pháp lý thực chất có căn cứ. Có thể truy xuất kho văn bản pháp luật bằng các công cụ trên để kiểm tra căn cứ.
 
 Trình bày ngắn gọn cơ sở suy luận và căn cứ pháp luật thực chất trước hoặc cùng với quyết định. Nêu rõ chủ thể, tội danh, điều khoản áp dụng, trách nhiệm, quyền, nghĩa vụ, đối tượng, phạm vi và điều kiện của từng quyết định khi có liên quan. Với yêu cầu khởi kiện, xác định yêu cầu nào được chấp nhận, chấp nhận một phần, bác bỏ hoặc đình chỉ theo căn cứ được cung cấp. Với nghĩa vụ tài chính, xác định chính xác số tiền, người phải thực hiện, người được hưởng và các điều kiện liên quan khi đủ dữ kiện.
 

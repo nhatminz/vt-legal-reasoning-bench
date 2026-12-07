@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from shared.evaluation.config import (
-    DEFAULT_BATCH_SIZE, Endpoint, flag, integer, run_identifier, seconds, task_paths,
+    DEFAULT_AGENT_BATCH_SIZE, Endpoint, flag, integer, run_identifier, seconds, task_paths,
 )
 from shared.legal_harness.config import AgentSettings
 
@@ -58,7 +58,7 @@ class RecallConfig(AgentSettings):
             run_id=run_identifier(env, resume),
             limit=None if env.get("LIMIT", "all") in {"", "all"} else integer(env, "LIMIT", 1),
             expected_count=integer(env, "EXPECTED_COUNT", 1) if env.get("EXPECTED_COUNT") else None,
-            batch_size=integer(env, "BATCH_SIZE", DEFAULT_BATCH_SIZE), generator=generator, api_timeout=timeout,
+            batch_size=integer(env, "BATCH_SIZE", DEFAULT_AGENT_BATCH_SIZE), generator=generator, api_timeout=timeout,
             api_max_retries=integer(env, "API_MAX_RETRIES", 3, minimum=0),
             retry_backoff=seconds(env, "RETRY_BACKOFF_SECONDS", 2, zero_allowed=True),
             **settings,

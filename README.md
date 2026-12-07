@@ -54,17 +54,17 @@ Khai báo `GENERATOR_BASE_URL`, `GENERATOR_MODEL` và `GENERATOR_API_KEY` theo s
 | Generator | `http://127.0.0.1:8001/v1` | `Qwen/Qwen3-4B` |
 | Judge của Application | `http://172.29.62.173:8000/v1` | `DeepSeek-V4.1-Flash-1017` |
 | Judge của Conclusion và E2E | `http://172.29.116.48:8000/v1` | `DeepSeek-V4.1-Flash-1017` |
-| Embedding của Rule Recall và E2E | `http://172.29.131.136:8001/v1` | `Nemotron-3-Embed-8B-BF16` |
+| Embedding của Rule Recall và E2E | `http://172.29.131.136:8000/v1` | `Nemotron-3-Embed-8B-BF16` |
 
 Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa chỉ mẫu. Hãy đặt URL theo từng dịch vụ thực tế, đặc biệt nếu chat và embedding được phục vụ trên hai port khác nhau.
 
-- Với Judge mặc định của E2E, runner bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng cấu hình endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác. `GENERATOR_THINKING_MODE=default` dùng cấu hình endpoint của Generator. `none` là alias cũ của `default`.
+- `GENERATOR_THINKING_MODE` và `GENERATOR_REASONING_EFFORT` mặc định để trống để dùng cấu hình endpoint. `default` và alias `none` cũng chọn cấu hình endpoint. Với Judge của E2E, runner mặc định bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng cấu hình endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác.
 - Với DeepSeek V4 trên vLLM, dùng `on`, `off`, `low`, `high`, `xhigh`, `max` hoặc số nguyên 1–100. Các mức có tên tương ứng 25, 50, 75, 100. Tiền tố `deepseek_vllm_` được hỗ trợ. `GENERATOR_REASONING_EFFORT` và `JUDGE_REASONING_EFFORT` đặt ngân sách riêng cho role đang bật thinking. Để tái lập mức Judge của mã nguồn cũ, đặt `JUDGE_THINKING_MODE=xhigh` cho Application hoặc `max` cho Conclusion.
-- Với Qwen3, dùng `qwen3_on` hoặc `qwen3_off`.
-- `GENERATOR_MAX_OUTPUT_TOKENS` và `JUDGE_MAX_OUTPUT_TOKENS` mặc định là 65536 token mỗi request. Context của từng endpoint cần đủ cho prompt và ngân sách output. Điều chỉnh biến của role tương ứng nếu endpoint có giới hạn thấp hơn.
+- Với Qwen3, dùng `qwen3_on` hoặc `qwen3_off` và để trống biến effort. Khi chọn `off` hoặc `default`, cũng để trống biến effort.
+- `GENERATOR_MAX_OUTPUT_TOKENS` của E2E và Rule Recall và `JUDGE_MAX_OUTPUT_TOKENS` của E2E mặc định là 131072 token (128k) mỗi request. Các task còn lại dùng mặc định 65536 token. Context của từng endpoint cần đủ cho prompt và ngân sách output. Điều chỉnh biến của role tương ứng nếu endpoint có giới hạn thấp hơn.
 - Rule Recall và các task dùng rubric hỗ trợ `GENERATOR_EXTRA_BODY`. Các task có Judge cũng hỗ trợ `JUDGE_EXTRA_BODY`. Cả hai nhận JSON object, ví dụ `'{"chat_template_kwargs":{"thinking":true,"reasoning_effort":50}}'` cho DeepSeek V4 vLLM. Khi dùng extra body cho thinking, để trống các biến thinking của role đó. Những trường điều khiển protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
 - `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra kết quả với schema cục bộ và có `JUDGE_JSON_RETRIES` lần sửa JSON, sau lời gọi đầu tiên.
-- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `JUDGE_CONCURRENCY` mặc định là 30. Generation và Judge xử lý từng batch theo giới hạn concurrency của role. Với Rule Recall và E2E, số worker generation còn bị giới hạn bởi `WORKERS`, mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
+- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. Với Rule Recall và E2E, `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `WORKERS` mặc định là 100. Generation chạy tối đa theo giới hạn nhỏ nhất trong ba biến đó. E2E mặc định `JUDGE_CONCURRENCY=100`. Các task còn lại dùng batch và concurrency mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
 
 ## Chạy tác vụ
 
@@ -94,7 +94,7 @@ LIMIT=all E2E_STRATEGY=irac bash e2e/scripts/evaluate_e2e.sh
 
 ## Rule Recall
 
-Dataset `RuleRecall/input/rule_recall_latest.jsonl` theo định dạng Lebench. Mỗi record có `id` hoặc `doc_name`, chuỗi `input` và mảng trích dẫn `expected_answer`. `category` và `difficulty` là metadata tùy chọn. Agent nhận `input` và có thể truy xuất corpus ở `RuleRecall/input/vietnamese-legal-corpus`. Agent nộp trích dẫn bằng `submit_rules`, ví dụ `Điều 114 Luật Tố tụng hành chính 2010`. Runner giữ tool nộp bài đến lượt `MAX_STEPS`.
+Dataset `RuleRecall/input/rule_recall_latest.jsonl` theo định dạng Lebench. Mỗi record có `id` hoặc `doc_name`, chuỗi `input` và mảng trích dẫn `expected_answer`. `category` và `difficulty` là metadata tùy chọn. Agent nhận `input` và có thể truy xuất corpus ở `RuleRecall/input/vietnamese-legal-corpus`. Skill Lebench ưu tiên căn cứ trực tiếp giải quyết vấn đề pháp lý của vụ việc và chỉ đưa căn cứ về thủ tục, án phí hoặc thi hành án khi chúng cần thiết để giải quyết vấn đề đang xét. Agent nộp trích dẫn bằng `submit_rules`, ví dụ `Điều 114 Luật Tố tụng hành chính 2010`. Runner giữ tool nộp bài đến lượt `MAX_STEPS`, mặc định 64.
 
 Scorer Lebench cho điểm cấp Điều và cấp văn bản theo phần thông tin có trong tham chiếu. Summary có macro và micro precision, recall, F1, số lượt gọi tool và thống kê theo category. `rule_recall_score` là alias của macro F1 cấp Điều. Theo cách tính của Lebench, case có tham chiếu hợp lệ mà agent chưa nộp được trích dẫn được chấm như nộp danh sách rỗng. Case thiếu tham chiếu có thể so khớp được ghi nhận riêng. `RESUME=1` tiếp tục các case còn thiếu và thử lại case gặp lỗi kỹ thuật.
 
@@ -119,9 +119,9 @@ Rule Recall và E2E dùng định dạng snapshot FAISS-only version 4 của Leb
 
 Chat endpoint phải hỗ trợ native OpenAI tool calls và trả `tool_calls` có ID. Bật tool-call parser phù hợp với model khi serve và bật reasoning parser phù hợp nếu endpoint có trường reasoning riêng. `GENERATOR_REASONING_FIELD=omit` dùng hành vi Lebench. Nếu protocol của endpoint yêu cầu gửi lại reasoning của lượt gọi tool, đặt `reasoning_content` hoặc `reasoning` theo protocol. `SAVE_REASONING_CONTENT` điều khiển lưu trường reasoning trong assistant trace.
 
-`SEARCH_THREADS` mặc định là 1 và `MAX_STEPS` mặc định là 24. Nếu agent đi tới lượt `MAX_STEPS`, runner gỡ tools khỏi request và thêm một tin nhắn yêu cầu hoàn thành các bước còn lại theo system prompt, rồi trả câu trả lời cuối cùng. Hướng dẫn này dùng chung cho Free và IRAC.
+`SEARCH_THREADS` mặc định là 1 và `MAX_STEPS` mặc định là 64 cho E2E và Rule Recall. Ở lượt `MAX_STEPS` của E2E, runner gỡ tools khỏi request và thêm một tin nhắn yêu cầu agent hoàn thành các bước còn lại theo system prompt và trả câu trả lời cuối cùng. Hướng dẫn này dùng chung cho Free và IRAC.
 
-`CONTEXT_WINDOW` của agent mặc định là 131072 và phải lớn hơn `GENERATOR_MAX_OUTPUT_TOKENS`. Đặt giới hạn context tương ứng trên chat server. Runner gửi nguyên conversation, kiểm tra usage khi endpoint báo số token và ghi nhận lỗi context hoặc hết ngân sách output. Judge dùng giới hạn riêng của endpoint Judge. Có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
+`CONTEXT_WINDOW` của E2E và Rule Recall mặc định là 262144 token (256k) và phải lớn hơn `GENERATOR_MAX_OUTPUT_TOKENS`. Đặt giới hạn context tương ứng trên chat server. Runner gửi nguyên conversation, kiểm tra usage khi endpoint báo số token và ghi nhận lỗi context hoặc hết ngân sách output. Endpoint Judge có giới hạn context riêng và cần đủ chỗ cho cả prompt chấm và ngân sách output. Có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
 
 ## Resume, judge-only và score-only
 

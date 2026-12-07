@@ -11,15 +11,20 @@ export CORPUS_DIR="${CORPUS_DIR:-${PROJECT_ROOT}/input/vietnamese-legal-corpus}"
 export GENERATOR_BASE_URL="${GENERATOR_BASE_URL:-http://127.0.0.1:8001/v1}"
 export GENERATOR_MODEL="${GENERATOR_MODEL:-Qwen/Qwen3-4B}"
 export GENERATOR_API_KEY="${GENERATOR_API_KEY:-EMPTY}"
+# Để trống cả mode và effort (mặc định) để dùng cấu hình endpoint.
+# DeepSeek V4 nhận on, off, low, high, xhigh, max hoặc số nguyên 1–100. Qwen3 nhận qwen3_on hoặc qwen3_off.
 export GENERATOR_THINKING_MODE="${GENERATOR_THINKING_MODE:-}"
+# Mặc định trống để dùng mức của mode hoặc endpoint. Khi bật thinking cho DeepSeek V4,
+# điền 1–100 hoặc low (25), high (50), xhigh (75), max (100). Ví dụ mode=on và effort=75.
+# Để trống effort với Qwen3 hoặc khi đặt mode off hay default.
 export GENERATOR_REASONING_EFFORT="${GENERATOR_REASONING_EFFORT:-}"
-export GENERATOR_MAX_OUTPUT_TOKENS="${GENERATOR_MAX_OUTPUT_TOKENS:-65536}"
+export GENERATOR_MAX_OUTPUT_TOKENS="${GENERATOR_MAX_OUTPUT_TOKENS:-131072}"
 export GENERATOR_EXTRA_BODY="${GENERATOR_EXTRA_BODY:-}"
-export GENERATOR_CONCURRENCY="${GENERATOR_CONCURRENCY:-30}"
+export GENERATOR_CONCURRENCY="${GENERATOR_CONCURRENCY:-100}"
 export GENERATOR_REASONING_FIELD="${GENERATOR_REASONING_FIELD:-omit}"
 export SAVE_REASONING_CONTENT="${SAVE_REASONING_CONTENT:-1}"
 
-export EMBEDDING_BASE_URL="${EMBEDDING_BASE_URL:-http://172.29.131.136:8001/v1}"
+export EMBEDDING_BASE_URL="${EMBEDDING_BASE_URL:-http://172.29.131.136:8000/v1}"
 export EMBEDDING_MODEL="${EMBEDDING_MODEL-Nemotron-3-Embed-8B-BF16}"
 export EMBEDDING_INDEX_MODEL="${EMBEDDING_INDEX_MODEL:-}"
 export EMBEDDING_API_KEY="${EMBEDDING_API_KEY:-EMPTY}"
@@ -29,13 +34,13 @@ export MODE="${MODE:-full}"
 export RUN_ID="${RUN_ID:-}"
 export RESUME="${RESUME:-0}"
 export EXPECTED_COUNT="${EXPECTED_COUNT:-}"
-export BATCH_SIZE="${BATCH_SIZE:-30}"
+export BATCH_SIZE="${BATCH_SIZE:-100}"
 export RESULTS_JSONL="${RESULTS_JSONL:-}"
 
-export WORKERS="${WORKERS:-30}"
+export WORKERS="${WORKERS:-100}"
 export SEARCH_THREADS="${SEARCH_THREADS:-1}"
-export MAX_STEPS="${MAX_STEPS:-24}"
-export CONTEXT_WINDOW="${CONTEXT_WINDOW:-131072}"
+export MAX_STEPS="${MAX_STEPS:-64}"
+export CONTEXT_WINDOW="${CONTEXT_WINDOW:-262144}"
 export VERBOSITY="${VERBOSITY:-0}"
 
 export API_TIMEOUT_SECONDS="${API_TIMEOUT_SECONDS:-600}"

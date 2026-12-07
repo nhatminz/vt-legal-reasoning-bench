@@ -11,6 +11,7 @@ from e2e_evaluation.config import E2EConfig
 from legal_application.pipeline import load_config as application_config
 from legal_conclusion_evaluation.pipeline import load_config as conclusion_config
 from mcq_issue.config import Config as IssueConfig
+from rule_recall.config import RecallConfig
 from shared.evaluation.config import BENCHMARK_ROOT, Endpoint
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,7 @@ SCRIPTS = {
     "application": ("LegalApplication", "run_application.sh", "legal_application", "rule_application_latest.jsonl"),
     "conclusion": ("LegalConclusion", "evaluate_conclusion.sh", "legal_conclusion_evaluation", "rule_conclusion_latest.jsonl"),
     "e2e": ("e2e", "evaluate_e2e.sh", "e2e_evaluation", "e2e_latest.jsonl"),
+    "recall": ("RuleRecall", "evaluate_rule_recall.sh", "rule_recall", "rule_recall_latest.jsonl"),
 }
 
 
@@ -26,15 +28,21 @@ SCRIPTS = {
 def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_path):
     project, script, module, filename = SCRIPTS[task]
     loaders = {"issue": IssueConfig.from_env, "application": application_config,
-               "conclusion": conclusion_config, "e2e": lambda env: E2EConfig.from_env(env).run}
+               "conclusion": conclusion_config, "e2e": lambda env: E2EConfig.from_env(env).run,
+               "recall": RecallConfig.from_env}
+    uses_harness = task in {"e2e", "recall"}
+    has_judge = task not in {"issue", "recall"}
+    tokens, concurrency = (131072, 100) if uses_harness else (65536, 30)
     direct = loaders[task]({})
     assert direct.input_path == BENCHMARK_ROOT / project / "input" / filename
-    assert direct.generator.max_output_tokens == 65536 and direct.batch_size == 30
+    assert direct.generator.max_output_tokens == tokens and direct.batch_size == concurrency
     if task == "issue":
-        assert direct.concurrency == 30
+        assert direct.concurrency == concurrency
     else:
-        assert direct.generator.concurrency == direct.judge.concurrency == 30
-        assert direct.judge.max_output_tokens == 65536
+        assert direct.generator.concurrency == concurrency
+    if has_judge:
+        assert direct.judge.concurrency == concurrency
+        assert direct.judge.max_output_tokens == tokens
     expected_output = BENCHMARK_ROOT / project / "outputs"
     if task == "e2e":
         expected_output /= "free"
@@ -48,7 +56,8 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
         '"$GENERATOR_MAX_OUTPUT_TOKENS" "$GENERATOR_CONCURRENCY" "$BATCH_SIZE" '
         '"${JUDGE_MAX_OUTPUT_TOKENS-unset}" "${JUDGE_CONCURRENCY-unset}" "${WORKERS-unset}" '
         '"${EMBEDDING_BASE_URL-unset}" "${EMBEDDING_MODEL-unset}" '
-        '"${JUDGE_THINKING_MODE-unset}" "${JUDGE_REASONING_EFFORT-unset}"\n',
+        '"${JUDGE_THINKING_MODE-unset}" "${JUDGE_REASONING_EFFORT-unset}" '
+        '"${MAX_STEPS-unset}" "${CONTEXT_WINDOW-unset}"\n',
         encoding="utf-8",
     )
     probe.chmod(0o755)
@@ -57,23 +66,28 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     ).splitlines()
     assert defaults[:6] == ["-m", module, str(BENCHMARK_ROOT), str(BENCHMARK_ROOT / project),
                             str(direct.input_path), str(expected_output)]
-    assert (defaults[7] == "unset") is (task == "issue")
-    assert defaults[10:13] == ["65536", "30", "30"]
-    assert defaults[13:15] == (["unset", "unset"] if task == "issue" else ["65536", "30"])
-    assert defaults[15] == ("30" if task == "e2e" else "unset")
+    assert (defaults[7] != "unset") is has_judge
+    assert defaults[10:13] == [str(tokens), str(concurrency), str(concurrency)]
+    assert defaults[13:15] == ([str(tokens), str(concurrency)] if has_judge else ["unset", "unset"])
+    assert defaults[15] == ("100" if uses_harness else "unset")
+    if uses_harness:
+        assert defaults[6] == str(BENCHMARK_ROOT / project / "input/vietnamese-legal-corpus")
+        assert defaults[16:] == [
+            "http://172.29.131.136:8000/v1", "Nemotron-3-Embed-8B-BF16", "unset", "unset", "64", "262144",
+        ]
     if task == "e2e":
-        assert defaults[6] == str(BENCHMARK_ROOT / "e2e/input/vietnamese-legal-corpus")
         assert defaults[8] == "free"
-        assert defaults[16:] == ["http://172.29.131.136:8001/v1", "Nemotron-3-Embed-8B-BF16", "unset", "unset"]
 
     benchmark = tmp_path / "benchmark"
     input_path, output = tmp_path / "selected.jsonl", tmp_path / "custom outputs"
     overrides = {"GENERATOR_MAX_OUTPUT_TOKENS": "1024", "GENERATOR_CONCURRENCY": "5", "BATCH_SIZE": "7"}
-    if task != "issue":
+    if has_judge:
         overrides.update(JUDGE_MAX_OUTPUT_TOKENS="2048", JUDGE_CONCURRENCY="4")
-    if task == "e2e":
+    if uses_harness:
         overrides.update(WORKERS="3", EMBEDDING_BASE_URL="http://localhost:9000/v1", EMBEDDING_MODEL="",
-                         JUDGE_THINKING_MODE="off", JUDGE_REASONING_EFFORT="")
+                         MAX_STEPS="9", CONTEXT_WINDOW="8192")
+    if task == "e2e":
+        overrides.update(JUDGE_THINKING_MODE="off", JUDGE_REASONING_EFFORT="")
     dispatched = subprocess.check_output(
         ["bash", str(ROOT / "scripts/evaluate.sh"), task], cwd=tmp_path, text=True,
         env={"PYTHON_BIN": str(probe), "BENCHMARK_ROOT": str(benchmark), "INPUT_JSONL": str(input_path),
@@ -82,11 +96,14 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     ).splitlines()
     assert dispatched[2:6] == [str(benchmark), str(benchmark / project), str(input_path), str(output)]
     assert dispatched[9:13] == ["10", "1024", "5", "7"]
-    assert dispatched[13:15] == (["unset", "unset"] if task == "issue" else ["2048", "4"])
+    assert dispatched[13:15] == (["2048", "4"] if has_judge else ["unset", "unset"])
+    if uses_harness:
+        assert dispatched[6] == str(tmp_path / "external")
+        assert dispatched[15:18] == ["3", "http://localhost:9000/v1", ""]
+        assert dispatched[20:] == ["9", "8192"]
     if task == "e2e":
-        assert dispatched[6] == str(tmp_path / "external") and dispatched[8] == "irac"
-        assert dispatched[15] == "3"
-        assert dispatched[16:] == ["http://localhost:9000/v1", "", "off", ""]
+        assert dispatched[8] == "irac"
+        assert dispatched[18:20] == ["off", ""]
 
 
 def test_e2e_finds_checkout_sources_with_an_active_external_venv(tmp_path):
@@ -166,7 +183,7 @@ def test_independent_thinking_and_shapes():
 def test_embedding_alias_requires_same_index_model():
     source = "nvidia/Nemotron-3-Embed-8B-BF16"
     default = E2EConfig.from_env({})
-    assert default.embedding_url == "http://172.29.131.136:8001/v1"
+    assert default.embedding_url == "http://172.29.131.136:8000/v1"
     assert default.served_embedding_model(source) == "Nemotron-3-Embed-8B-BF16"
     with pytest.raises(ValueError, match="does not match"):
         default.served_embedding_model("another-checkpoint")
@@ -192,7 +209,7 @@ def test_e2e_judge_thinking_default_and_overrides(env, expected):
 
 
 @pytest.mark.parametrize(("key", "value"), [
-    ("E2E_STRATEGY", "wrong"), ("WORKERS", "65"), ("SEARCH_THREADS", "9"),
+    ("E2E_STRATEGY", "wrong"), ("WORKERS", "101"), ("SEARCH_THREADS", "9"),
     ("CONTEXT_WINDOW", "4096"), ("VERBOSITY", "2"), ("GENERATOR_REASONING_FIELD", "guess"),
 ])
 def test_e2e_execution_config(key, value):
@@ -200,13 +217,14 @@ def test_e2e_execution_config(key, value):
         E2EConfig.from_env({key: value})
 
 
-def test_e2e_generator_budget_leaves_room_for_context():
-    default = E2EConfig.from_env({})
-    assert default.workers == 30
-    assert default.context_window == 131072
-    assert default.run.generator.max_output_tokens < default.context_window
+@pytest.mark.parametrize("config_type", [E2EConfig, RecallConfig])
+def test_agent_generator_budget_leaves_room_for_context(config_type):
+    default = config_type.from_env({})
+    assert default.workers == 100 and default.max_steps == 64
+    assert default.context_window == 262144
+    assert getattr(default, "run", default).generator.max_output_tokens == 131072
 
     with pytest.raises(ValueError, match="GENERATOR_MAX_OUTPUT_TOKENS must be smaller than CONTEXT_WINDOW"):
-        E2EConfig.from_env({"CONTEXT_WINDOW": "65536"})
-    override = E2EConfig.from_env({"CONTEXT_WINDOW": "65536", "GENERATOR_MAX_OUTPUT_TOKENS": "32768"})
-    assert override.run.generator.max_output_tokens == 32768
+        config_type.from_env({"CONTEXT_WINDOW": "131072"})
+    override = config_type.from_env({"CONTEXT_WINDOW": "65536", "GENERATOR_MAX_OUTPUT_TOKENS": "32768"})
+    assert getattr(override, "run", override).generator.max_output_tokens == 32768

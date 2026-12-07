@@ -20,6 +20,10 @@ APPLICATION_JUDGE_URL = "http://172.29.62.173:8000/v1"
 DEFAULT_MAX_OUTPUT_TOKENS = 65536
 DEFAULT_CONCURRENCY = 30
 DEFAULT_BATCH_SIZE = 30
+DEFAULT_AGENT_MAX_OUTPUT_TOKENS = 128 * 1024
+DEFAULT_AGENT_CONCURRENCY = 100
+DEFAULT_AGENT_BATCH_SIZE = 100
+LEGAL_AGENT_TASKS = {"e2e", "RuleRecall"}
 DEEPSEEK_EFFORTS = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
 THINKING_FIELDS = {"thinking", "enable_thinking", "reasoning_effort"}
 REQUEST_FIELDS = {
@@ -235,8 +239,10 @@ class Endpoint:
         token_key = f"{role}_MAX_OUTPUT_TOKENS"
         if task == "LegalApplication" and token_key not in env and env.get("MAX_OUTPUT_TOKENS"):
             token_key = "MAX_OUTPUT_TOKENS"
-        return cls(url, model, api_key(env, role), integer(env, token_key, DEFAULT_MAX_OUTPUT_TOKENS),
-                   integer(env, f"{role}_CONCURRENCY", DEFAULT_CONCURRENCY),
+        token_default = DEFAULT_AGENT_MAX_OUTPUT_TOKENS if task in LEGAL_AGENT_TASKS else DEFAULT_MAX_OUTPUT_TOKENS
+        concurrency_default = DEFAULT_AGENT_CONCURRENCY if task in LEGAL_AGENT_TASKS else DEFAULT_CONCURRENCY
+        return cls(url, model, api_key(env, role), integer(env, token_key, token_default),
+                   integer(env, f"{role}_CONCURRENCY", concurrency_default),
                    parameters, response_format)
 
     def request_settings(self) -> dict:
@@ -289,7 +295,7 @@ class JudgeRunConfig:
             task, benchmark, project, input_path, output, Path(origin).resolve() if origin else None,
             run_identifier(env, resume), mode, resume, limit,
             integer(env, "EXPECTED_COUNT", 1) if env.get("EXPECTED_COUNT") else None,
-            integer(env, "BATCH_SIZE", DEFAULT_BATCH_SIZE),
+            integer(env, "BATCH_SIZE", DEFAULT_AGENT_BATCH_SIZE if task in LEGAL_AGENT_TASKS else DEFAULT_BATCH_SIZE),
             Endpoint.from_env(env, "GENERATOR", task) if mode == "full" else None,
             Endpoint.from_env(env, "JUDGE", task) if mode != "validate-only" else None,
             seconds(env, "API_TIMEOUT_SECONDS", 600 if task == "e2e" else 1800),

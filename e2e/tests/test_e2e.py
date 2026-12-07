@@ -146,7 +146,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
             return 200, {"data": [{"index": 0, "embedding": [3, 1, 0, 8]}]}
         generator_bodies.append(body)
         assert request_path == "/v1/chat/completions"
-        assert body["max_tokens"] == 65536
+        assert body["max_tokens"] == 131072
         assert body["chat_template_kwargs"] == {"enable_thinking": True}
         encoded = json.dumps(body, ensure_ascii=False)
         assert GOLD not in encoded and HIDDEN not in encoded
@@ -184,7 +184,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
     def judge(request):
         body = json.loads(request.content)
         judge_bodies.append(body)
-        assert body["max_tokens"] == 65536
+        assert body["max_tokens"] == 131072
         assert body["response_format"] == {"type": "json_object"}
         assert body["chat_template_kwargs"] == {"reasoning_effort": 37}
         assert "tools" not in body
@@ -348,6 +348,7 @@ def test_strategy_prompt_and_judge_protocol_are_shared():
     free = pipeline.strategy_prompt("free")
     irac = pipeline.strategy_prompt("irac")
     assert "Không bắt buộc gọi bất kỳ công cụ nào" in free
+    assert "Đầu vào là tình huống thực tế trong `facts_clean`" in free
     assert all(heading in irac for heading in ("## I", "## R", "## A", "## C"))
     for system in (free, irac):
         assert "facts_clean" in system and "submit_rules" not in system
