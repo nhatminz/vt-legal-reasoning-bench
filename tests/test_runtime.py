@@ -46,7 +46,9 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
         'printf "%s\\n" "$@" "$BENCHMARK_ROOT" "$PROJECT_ROOT" "$INPUT_JSONL" "$OUTPUT_DIR" '
         '"${CORPUS_DIR-unset}" "${JUDGE_MODEL-unset}" "${E2E_STRATEGY-unset}" "$LIMIT" '
         '"$GENERATOR_MAX_OUTPUT_TOKENS" "$GENERATOR_CONCURRENCY" "$BATCH_SIZE" '
-        '"${JUDGE_MAX_OUTPUT_TOKENS-unset}" "${JUDGE_CONCURRENCY-unset}" "${WORKERS-unset}"\n',
+        '"${JUDGE_MAX_OUTPUT_TOKENS-unset}" "${JUDGE_CONCURRENCY-unset}" "${WORKERS-unset}" '
+        '"${EMBEDDING_BASE_URL-unset}" "${EMBEDDING_MODEL-unset}" '
+        '"${JUDGE_THINKING_MODE-unset}" "${JUDGE_REASONING_EFFORT-unset}"\n',
         encoding="utf-8",
     )
     probe.chmod(0o755)
@@ -62,6 +64,7 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     if task == "e2e":
         assert defaults[6] == str(BENCHMARK_ROOT / "e2e/input/vietnamese-legal-corpus")
         assert defaults[8] == "free"
+        assert defaults[16:] == ["http://172.29.131.136:8001/v1", "Nemotron-3-Embed-8B-BF16", "unset", "unset"]
 
     benchmark = tmp_path / "benchmark"
     input_path, output = tmp_path / "selected.jsonl", tmp_path / "custom outputs"
@@ -69,7 +72,8 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     if task != "issue":
         overrides.update(JUDGE_MAX_OUTPUT_TOKENS="2048", JUDGE_CONCURRENCY="4")
     if task == "e2e":
-        overrides["WORKERS"] = "3"
+        overrides.update(WORKERS="3", EMBEDDING_BASE_URL="http://localhost:9000/v1", EMBEDDING_MODEL="",
+                         JUDGE_THINKING_MODE="off", JUDGE_REASONING_EFFORT="")
     dispatched = subprocess.check_output(
         ["bash", str(ROOT / "scripts/evaluate.sh"), task], cwd=tmp_path, text=True,
         env={"PYTHON_BIN": str(probe), "BENCHMARK_ROOT": str(benchmark), "INPUT_JSONL": str(input_path),
@@ -82,6 +86,7 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     if task == "e2e":
         assert dispatched[6] == str(tmp_path / "external") and dispatched[8] == "irac"
         assert dispatched[15] == "3"
+        assert dispatched[16:] == ["http://localhost:9000/v1", "", "off", ""]
 
 
 def test_e2e_finds_checkout_sources_with_an_active_external_venv(tmp_path):
@@ -160,12 +165,30 @@ def test_independent_thinking_and_shapes():
 
 def test_embedding_alias_requires_same_index_model():
     source = "nvidia/Nemotron-3-Embed-8B-BF16"
-    assert E2EConfig.from_env({}).served_embedding_model(source) == source
+    default = E2EConfig.from_env({})
+    assert default.embedding_url == "http://172.29.131.136:8001/v1"
+    assert default.served_embedding_model(source) == "Nemotron-3-Embed-8B-BF16"
+    with pytest.raises(ValueError, match="does not match"):
+        default.served_embedding_model("another-checkpoint")
+    assert E2EConfig.from_env({"EMBEDDING_MODEL": ""}).served_embedding_model(source) == source
     with pytest.raises(ValueError, match="differs"):
         E2EConfig.from_env({"EMBEDDING_MODEL": "different"}).served_embedding_model(source)
     with pytest.raises(ValueError, match="does not match"):
         E2EConfig.from_env({"EMBEDDING_MODEL": "alias", "EMBEDDING_INDEX_MODEL": "another"}).served_embedding_model(source)
     assert E2EConfig.from_env({"EMBEDDING_MODEL": "alias", "EMBEDDING_INDEX_MODEL": source}).served_embedding_model(source) == "alias"
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    ({}, {"chat_template_kwargs": {"thinking": True, "reasoning_effort": 75}}),
+    ({"JUDGE_THINKING_MODE": "default"}, {}),
+    ({"JUDGE_THINKING_MODE": "off"}, {"chat_template_kwargs": {"thinking": False}}),
+    ({"JUDGE_REASONING_EFFORT": "37"}, {"chat_template_kwargs": {"thinking": True, "reasoning_effort": 37}}),
+    ({"JUDGE_MODEL": "Qwen3"}, {}),
+    ({"JUDGE_EXTRA_BODY": '{"temperature":0}'},
+     {"temperature": 0, "chat_template_kwargs": {"thinking": True, "reasoning_effort": 75}}),
+])
+def test_e2e_judge_thinking_default_and_overrides(env, expected):
+    assert E2EConfig.from_env(env).run.judge.parameters == expected
 
 
 @pytest.mark.parametrize(("key", "value"), [

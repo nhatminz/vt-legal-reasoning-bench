@@ -7,6 +7,9 @@ from pathlib import Path
 from shared.evaluation.config import JudgeRunConfig, api_base_url, api_key, flag, integer, seconds
 
 DEFAULT_WORKERS = 30
+DEFAULT_EMBEDDING_URL = "http://172.29.131.136:8001/v1"
+DEFAULT_EMBEDDING_MODEL = "Nemotron-3-Embed-8B-BF16"
+DEFAULT_EMBEDDING_INDEX_MODEL = "nvidia/Nemotron-3-Embed-8B-BF16"
 
 
 @dataclass(frozen=True)
@@ -53,9 +56,9 @@ class E2EConfig:
             raise ValueError("GENERATOR_REASONING_FIELD must be omit, reasoning_content or reasoning")
         return cls(
             config, strategy, corpus,
-            embedding_url=api_base_url(env.get("EMBEDDING_BASE_URL", "http://127.0.0.1:8001/v1"),
+            embedding_url=api_base_url(env.get("EMBEDDING_BASE_URL", DEFAULT_EMBEDDING_URL),
                                        "EMBEDDING_BASE_URL"),
-            embedding_model=env.get("EMBEDDING_MODEL", "").strip(),
+            embedding_model=env.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL).strip(),
             embedding_index_model=env.get("EMBEDDING_INDEX_MODEL", "").strip(),
             embedding_key=api_key(env, "EMBEDDING"),
             embedding_timeout=seconds(env, "EMBEDDING_TIMEOUT_SECONDS", config.api_timeout),
@@ -67,9 +70,12 @@ class E2EConfig:
         )
 
     def served_embedding_model(self, manifest_model: str) -> str:
-        if self.embedding_index_model and self.embedding_index_model != manifest_model:
+        index_model = self.embedding_index_model
+        if not index_model and self.embedding_model == DEFAULT_EMBEDDING_MODEL and self.embedding_model != manifest_model:
+            index_model = DEFAULT_EMBEDDING_INDEX_MODEL
+        if index_model and index_model != manifest_model:
             raise ValueError("EMBEDDING_INDEX_MODEL does not match the corpus manifest")
-        if self.embedding_model and self.embedding_model != manifest_model and not self.embedding_index_model:
+        if self.embedding_model and self.embedding_model != manifest_model and not index_model:
             raise ValueError("EMBEDDING_MODEL differs from the corpus manifest. For a served alias, set "
                              "EMBEDDING_INDEX_MODEL to the manifest model and serve those same model weights.")
         return self.embedding_model or manifest_model

@@ -50,11 +50,11 @@ Khai báo `GENERATOR_BASE_URL`, `GENERATOR_MODEL` và `GENERATOR_API_KEY` theo s
 | Generator | `http://127.0.0.1:8001/v1` | `Qwen/Qwen3-4B` |
 | Judge của Application | `http://172.29.62.173:8000/v1` | `DeepSeek-V4.1-Flash-1017` |
 | Judge của Conclusion và E2E | `http://172.29.116.48:8000/v1` | `DeepSeek-V4.1-Flash-1017` |
-| Embedding của E2E | `http://127.0.0.1:8001/v1` | Theo `embedding_model` trong manifest |
+| Embedding của E2E | `http://172.29.131.136:8001/v1` | `Nemotron-3-Embed-8B-BF16` |
 
 Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa chỉ mẫu. Hãy đặt URL theo từng dịch vụ thực tế, đặc biệt nếu chat và embedding được phục vụ trên hai port khác nhau.
 
-- `GENERATOR_THINKING_MODE` và `JUDGE_THINKING_MODE` để trống hoặc đặt `default` để endpoint tự chọn. `none` là alias cũ của `default`.
+- Với Judge mặc định của E2E, runner bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng cấu hình endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác. `GENERATOR_THINKING_MODE=default` dùng cấu hình endpoint của Generator. `none` là alias cũ của `default`.
 - Với DeepSeek V4 trên vLLM, dùng `on`, `off`, `low`, `high`, `xhigh`, `max` hoặc số nguyên 1–100. Các mức có tên tương ứng 25, 50, 75, 100. Tiền tố `deepseek_vllm_` được hỗ trợ. `GENERATOR_REASONING_EFFORT` và `JUDGE_REASONING_EFFORT` đặt ngân sách riêng cho role đang bật thinking. Để tái lập mức Judge của mã nguồn cũ, đặt `JUDGE_THINKING_MODE=xhigh` cho Application hoặc `max` cho Conclusion.
 - Với Qwen3, dùng `qwen3_on` hoặc `qwen3_off`.
 - `GENERATOR_MAX_OUTPUT_TOKENS` và `JUDGE_MAX_OUTPUT_TOKENS` mặc định là 65536 token mỗi request. Context của từng endpoint cần đủ cho prompt và ngân sách output. Điều chỉnh biến của role tương ứng nếu endpoint có giới hạn thấp hơn.
@@ -92,7 +92,7 @@ Free cho phép agent tự chọn cách giải và quyết định khi nào cần
 
 E2E dùng snapshot FAISS-only version 4 của Lebench, với ID map và các shard được đánh số liên tục. Runner kiểm tra manifest và hash các file corpus để xác minh resume. Tiến trình corpus nạp FAISS và ID map một lần. Mỗi văn bản được đọc từ shard và kiểm tra ID theo vị trí khi truy xuất. Embedding giữ query prefix và phép chuẩn hóa L2 từ Lebench. Corpus tham chiếu có index khoảng 2,8 GB. Cấp thêm RAM cho ID map, các worker và các phản hồi công cụ lớn.
 
-Để trống `EMBEDDING_MODEL` để dùng model ghi trong manifest, thường là `nvidia/Nemotron-3-Embed-8B-BF16`. Nếu endpoint phục vụ chính trọng số đó dưới một alias, đặt `EMBEDDING_MODEL` thành alias và `EMBEDDING_INDEX_MODEL` thành model trong manifest. Alias xác nhận cấu hình triển khai. Phía runner kiểm tra manifest và hình dạng vector, còn trọng số do embedding server kiểm soát.
+`EMBEDDING_MODEL` là tên model được gửi đến API. `EMBEDDING_INDEX_MODEL` là tên checkpoint đã tạo các vector trong `index.faiss`. Tên checkpoint phải khớp trường `embedding_model` trong `manifest.json`. Cấu hình B200 mặc định ghép alias `Nemotron-3-Embed-8B-BF16` với checkpoint `nvidia/Nemotron-3-Embed-8B-BF16`. Nếu dùng alias khác, đặt `EMBEDDING_INDEX_MODEL` theo manifest và phục vụ cùng trọng số. Đặt `EMBEDDING_MODEL=""` để gửi trực tiếp tên trong manifest. Runner xác minh tên checkpoint và hình dạng vector, còn trọng số được cấu hình trên embedding server.
 
 Chat endpoint phải hỗ trợ native OpenAI tool calls và trả `tool_calls` có ID. Bật tool-call parser phù hợp với model khi serve và bật reasoning parser phù hợp nếu endpoint có trường reasoning riêng. `GENERATOR_REASONING_FIELD=omit` dùng hành vi Lebench. Nếu protocol của endpoint yêu cầu gửi lại reasoning của lượt gọi tool, đặt `reasoning_content` hoặc `reasoning` theo protocol. `SAVE_REASONING_CONTENT` điều khiển lưu trường reasoning trong assistant trace.
 

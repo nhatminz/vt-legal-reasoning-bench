@@ -21,6 +21,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 65536
 DEFAULT_CONCURRENCY = 30
 DEFAULT_BATCH_SIZE = 30
 DEEPSEEK_EFFORTS = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
+THINKING_FIELDS = {"thinking", "enable_thinking", "reasoning_effort"}
 REQUEST_FIELDS = {
     "base_url", "model", "messages", "tools", "tool_choice", "functions", "function_call", "max_tokens",
     "max_completion_tokens", "max_output_tokens", "stream", "stream_options", "response_format",
@@ -172,8 +173,7 @@ def _extra_parameters(env, role: str, model: str, thinking: dict) -> dict:
     template = value.get("chat_template_kwargs", {})
     if not isinstance(template, dict):
         raise ValueError(f"{variable} chat_template_kwargs must be an object")
-    known = {"thinking", "enable_thinking", "reasoning_effort"}
-    if thinking and (known.intersection(template) or known.intersection(value)):
+    if thinking and (THINKING_FIELDS.intersection(template) or THINKING_FIELDS.intersection(value)):
         raise ValueError(f"{variable} conflicts with explicit {role} thinking settings")
     for key in ("thinking", "enable_thinking"):
         if key in template and type(template[key]) is not bool:
@@ -212,6 +212,13 @@ class Endpoint:
         parameters = _extra_parameters(env, role, model, thinking_parameters(env, role, model))
         response_format = None
         if judge:
+            template = parameters.get("chat_template_kwargs", {})
+            if (task == "e2e" and model == JUDGE_MODEL
+                    and "JUDGE_THINKING_MODE" not in env and "JUDGE_REASONING_EFFORT" not in env
+                    and THINKING_FIELDS.isdisjoint(template) and THINKING_FIELDS.isdisjoint(parameters)):
+                parameters["chat_template_kwargs"] = {
+                    **template, "thinking": True, "reasoning_effort": DEEPSEEK_EFFORTS["xhigh"],
+                }
             response_format = env.get("JUDGE_RESPONSE_FORMAT", "").strip()
             if "response_format" in parameters:
                 extra_format = parameters.pop("response_format")

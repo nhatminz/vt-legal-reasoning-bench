@@ -126,6 +126,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         "INPUT_JSONL": str(path), "CORPUS_DIR": str(corpus), "OUTPUT_DIR": str(tmp_path / "runs"),
         "RUN_ID": "free", "WORKERS": "4", "GENERATOR_CONCURRENCY": "2", "BATCH_SIZE": "3", "MAX_STEPS": "3",
         "API_MAX_RETRIES": "0", "JUDGE_JSON_RETRIES": "0", "RETRY_BACKOFF_SECONDS": "0",
+        "EMBEDDING_MODEL": "",
         "GENERATOR_EXTRA_BODY": '{"chat_template_kwargs":{"enable_thinking":true}}',
         "JUDGE_EXTRA_BODY": '{"chat_template_kwargs":{"reasoning_effort":37},"response_format":{"type":"json_object"}}',
     }
