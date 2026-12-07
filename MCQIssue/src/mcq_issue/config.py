@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Mapping
 
 from shared.evaluation.config import (
+    DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, DEFAULT_MAX_OUTPUT_TOKENS,
     GENERATOR_MODEL, GENERATOR_URL, api_base_url, api_key, flag, integer, run_identifier,
     seconds, task_paths, thinking_parameters,
 )
@@ -25,7 +26,8 @@ class Endpoint:
         model = env.get("GENERATOR_MODEL", GENERATOR_MODEL).strip()
         if not model:
             raise ValueError("GENERATOR_MODEL cannot be blank")
-        return cls(url, model, api_key(env, "GENERATOR"), integer(env, "GENERATOR_MAX_OUTPUT_TOKENS", 32768),
+        return cls(url, model, api_key(env, "GENERATOR"),
+                   integer(env, "GENERATOR_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS),
                    thinking_parameters(env, "GENERATOR", model))
 
     def request_settings(self) -> dict:
@@ -76,8 +78,8 @@ class Config:
             run_id=run_id, mode=mode, resume=resume,
             limit=None if env.get("LIMIT", "all") == "all" else integer(env, "LIMIT", 1),
             expected_count=integer(env, "EXPECTED_COUNT", 524),
-            batch_size=integer(env, "BATCH_SIZE", 100),
-            concurrency=integer(env, "GENERATOR_CONCURRENCY", 100),
+            batch_size=integer(env, "BATCH_SIZE", DEFAULT_BATCH_SIZE),
+            concurrency=integer(env, "GENERATOR_CONCURRENCY", DEFAULT_CONCURRENCY),
             generation_path=Path(source).resolve() if source else None,
             generator=Endpoint.from_env(env) if mode == "full" else None,
             save_reasoning=flag(env, "SAVE_REASONING_CONTENT"),

@@ -87,7 +87,7 @@ def test_mock_smoke_metrics_and_payload(setup_run):
         assert list(user) == ["question", "options"] and user == {key: row[key] for key in ("question", "options")}
         assert list(user["options"]) == list(row["options"])
         assert body["chat_template_kwargs"] == {"enable_thinking": True}
-        assert body["model"] == config.generator.model and body["max_tokens"] == 32768 and body["stream"] is False
+        assert body["model"] == config.generator.model and body["max_tokens"] == 65536 and body["stream"] is False
         assert "response_format" not in body
         assert body["messages"][0]["role"] == "system" and "Chọn tất cả phương án đúng" in body["messages"][0]["content"]
         assert body["messages"][1]["role"] == "user"

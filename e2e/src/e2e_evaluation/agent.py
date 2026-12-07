@@ -16,6 +16,13 @@ from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession, too
 
 _RETRIEVAL_TOOLS = {"search_legal_rules", "get_legal_rule", "check_validity", "check_relationship"}
 _TOOL_FILE_FIELDS = {"create_file": ("path", "content"), "append_file": ("path", "content"), "read_file": ("path",)}
+FINALIZATION_INSTRUCTION = (
+    "Ngân sách sử dụng công cụ đã kết thúc. Không tiếp tục gọi công cụ hoặc tìm kiếm thêm thông tin. "
+    "Dựa trên tình tiết đầu vào, các thông tin đã thu thập và kết quả xử lý trước đó, hãy tiếp tục và hoàn thành "
+    "tất cả các bước còn lại của nhiệm vụ theo quy trình được hướng dẫn trong system prompt. "
+    "Đưa ra câu trả lời cuối cùng đầy đủ, nhất quán và đúng định dạng yêu cầu. "
+    "Không dừng lại ở một bước trung gian và không trả về câu trả lời rỗng."
+)
 
 
 def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, max_steps: int,
@@ -33,8 +40,11 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
         steps = step
         if verbosity:
             print(f"E2E agent step {step}/{max_steps} | {session.workspace.name}", file=sys.stderr, flush=True)
-        # Lebench reserves the final turn for an answer, with no tools in the request.
-        active_tools = CONCLUSION_TOOLS if step < max_steps else []
+        if step == max_steps:
+            active_tools = []
+            messages.append({"role": "user", "content": FINALIZATION_INSTRUCTION})
+        else:
+            active_tools = CONCLUSION_TOOLS
         try:
             assistant, requests = agent.complete(messages, tools=active_tools)
         except RequestFailure as exc:

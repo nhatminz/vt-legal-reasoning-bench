@@ -56,10 +56,11 @@ Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa c
 
 - `GENERATOR_THINKING_MODE` và `JUDGE_THINKING_MODE` để trống hoặc đặt `default` để endpoint tự chọn. `none` là alias cũ của `default`.
 - Với DeepSeek V4 trên vLLM, dùng `on`, `off`, `low`, `high`, `xhigh`, `max` hoặc số nguyên 1–100. Các mức có tên tương ứng 25, 50, 75, 100. Tiền tố `deepseek_vllm_` được hỗ trợ. `GENERATOR_REASONING_EFFORT` và `JUDGE_REASONING_EFFORT` đặt ngân sách riêng cho role đang bật thinking. Để tái lập mức Judge của mã nguồn cũ, đặt `JUDGE_THINKING_MODE=xhigh` cho Application hoặc `max` cho Conclusion.
-- Với Qwen3, dùng `qwen3_on` hoặc `qwen3_off`. Điều chỉnh `GENERATOR_MAX_OUTPUT_TOKENS` và `JUDGE_MAX_OUTPUT_TOKENS` theo giới hạn của từng endpoint.
+- Với Qwen3, dùng `qwen3_on` hoặc `qwen3_off`.
+- `GENERATOR_MAX_OUTPUT_TOKENS` và `JUDGE_MAX_OUTPUT_TOKENS` mặc định là 65536 token mỗi request. Context của từng endpoint cần đủ cho prompt và ngân sách output. Điều chỉnh biến của role tương ứng nếu endpoint có giới hạn thấp hơn.
 - Ở các task dùng rubric, `GENERATOR_EXTRA_BODY` và `JUDGE_EXTRA_BODY` nhận JSON object. Ví dụ `'{"chat_template_kwargs":{"thinking":true,"reasoning_effort":50}}'` cho DeepSeek V4 vLLM. Khi dùng extra body cho thinking, để trống các biến thinking của role đó. Những trường điều khiển protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
 - `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra kết quả với schema cục bộ và có `JUDGE_JSON_RETRIES` lần sửa JSON, sau lời gọi đầu tiên.
-- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. `BATCH_SIZE` độc lập với `LIMIT` và giới hạn worker. Ba tác vụ text dùng `GENERATOR_CONCURRENCY`. Tác vụ có Judge dùng `JUDGE_CONCURRENCY`. E2E dùng `WORKERS` cho agent và có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`.
+- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `JUDGE_CONCURRENCY` mặc định là 30. Generation và Judge xử lý từng batch theo giới hạn concurrency của role. Với E2E, số worker generation còn bị giới hạn bởi `WORKERS`, mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
 
 ## Chạy tác vụ
 
@@ -95,7 +96,9 @@ E2E dùng snapshot FAISS-only version 4 của Lebench, với ID map và các sha
 
 Chat endpoint phải hỗ trợ native OpenAI tool calls và trả `tool_calls` có ID. Bật tool-call parser phù hợp với model khi serve và bật reasoning parser phù hợp nếu endpoint có trường reasoning riêng. `GENERATOR_REASONING_FIELD=omit` dùng hành vi Lebench. Nếu protocol của endpoint yêu cầu gửi lại reasoning của lượt gọi tool, đặt `reasoning_content` hoặc `reasoning` theo protocol. `SAVE_REASONING_CONTENT` điều khiển lưu trường reasoning trong assistant trace.
 
-`WORKERS` mặc định 4, `SEARCH_THREADS` mặc định 1 và `MAX_STEPS` mặc định 24. Lượt cuối dành cho kết luận và các tool bị gỡ khỏi request. Đặt giới hạn context của chat server phù hợp với `CONTEXT_WINDOW` của run, mặc định 131072. Runner kiểm tra usage nếu server báo số token, ghi nhận lỗi context từ server và giữ toàn bộ dữ liệu trong request. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
+`SEARCH_THREADS` mặc định là 1 và `MAX_STEPS` mặc định là 24. Nếu agent đi tới lượt `MAX_STEPS`, runner gỡ tools khỏi request và thêm một tin nhắn yêu cầu hoàn thành các bước còn lại theo system prompt, rồi trả câu trả lời cuối cùng. Hướng dẫn này dùng chung cho Free và IRAC.
+
+`CONTEXT_WINDOW` của agent mặc định là 131072 và phải lớn hơn `GENERATOR_MAX_OUTPUT_TOKENS`. Đặt giới hạn context tương ứng trên chat server. Runner gửi nguyên conversation, kiểm tra usage khi endpoint báo số token và ghi nhận lỗi context hoặc hết ngân sách output. Judge dùng giới hạn riêng của endpoint Judge. Có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
 
 ## Resume, judge-only và score-only
 

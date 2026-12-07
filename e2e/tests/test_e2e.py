@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from e2e_evaluation import pipeline
-from e2e_evaluation.agent import run_task
+from e2e_evaluation.agent import FINALIZATION_INSTRUCTION, run_task
 from e2e_evaluation.config import E2EConfig
 from legal_conclusion_evaluation.data import read_dataset
 from legal_conclusion_evaluation.prompts import judge_protocol
@@ -124,7 +124,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
     original_dataset = path.read_bytes()
     env = {
         "INPUT_JSONL": str(path), "CORPUS_DIR": str(corpus), "OUTPUT_DIR": str(tmp_path / "runs"),
-        "RUN_ID": "free", "WORKERS": "2", "BATCH_SIZE": "3", "MAX_STEPS": "3",
+        "RUN_ID": "free", "WORKERS": "4", "GENERATOR_CONCURRENCY": "2", "BATCH_SIZE": "3", "MAX_STEPS": "3",
         "API_MAX_RETRIES": "0", "JUDGE_JSON_RETRIES": "0", "RETRY_BACKOFF_SECONDS": "0",
         "GENERATOR_EXTRA_BODY": '{"chat_template_kwargs":{"enable_thinking":true}}',
         "JUDGE_EXTRA_BODY": '{"chat_template_kwargs":{"reasoning_effort":37},"response_format":{"type":"json_object"}}',
@@ -132,9 +132,9 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
     generator_bodies, embedding_bodies, judge_bodies, manager_starts = [], [], [], []
     original_workers = pipeline._start_workers
 
-    def count_starts(*args):
-        manager_starts.append(args[1].strategy)
-        return original_workers(*args)
+    def count_starts(stack, config, identity, skill, worker_count):
+        manager_starts.append((config.strategy, worker_count))
+        return original_workers(stack, config, identity, skill, worker_count)
 
     monkeypatch.setattr(pipeline, "_start_workers", count_starts)
 
@@ -145,6 +145,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
             return 200, {"data": [{"index": 0, "embedding": [3, 1, 0, 8]}]}
         generator_bodies.append(body)
         assert request_path == "/v1/chat/completions"
+        assert body["max_tokens"] == 65536
         assert body["chat_template_kwargs"] == {"enable_thinking": True}
         encoded = json.dumps(body, ensure_ascii=False)
         assert GOLD not in encoded and HIDDEN not in encoded
@@ -152,6 +153,11 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         messages = body["messages"]
         assert messages[1]["content"] in [row["input"]["facts_clean"] for row in records]
         assert "submit_rules" not in messages[0]["content"]
+        finalization = {"role": "user", "content": FINALIZATION_INSTRUCTION}
+        if "tools" in body:
+            assert finalization not in messages
+        else:
+            assert messages[-1] == finalization and messages.count(finalization) == 1
         if "budget" in messages[1]["content"]:
             return 200, completion("Kết luận dang dở", finish="length")
         if len(messages) == 2:
@@ -177,6 +183,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
     def judge(request):
         body = json.loads(request.content)
         judge_bodies.append(body)
+        assert body["max_tokens"] == 65536
         assert body["response_format"] == {"type": "json_object"}
         assert body["chat_template_kwargs"] == {"reasoning_effort": 37}
         assert "tools" not in body
@@ -200,7 +207,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         summary = asyncio.run(pipeline.run(config, judge_transport=httpx.MockTransport(judge)))
         irac = E2EConfig.from_env({**env, "E2E_STRATEGY": "irac", "RUN_ID": "irac"})
         irac_summary = asyncio.run(pipeline.run(irac, judge_transport=httpx.MockTransport(judge)))
-        assert manager_starts == ["free", "irac"] and len(embedding_bodies) == 4
+        assert manager_starts == [("free", 2), ("irac", 2)] and len(embedding_bodies) == 4
         assert len(generator_bodies) == 14 and len(judge_bodies) == 4
         free_snapshot = json.loads((config.run_dir / "config.json").read_text())["identity"]
         irac_snapshot = json.loads((irac.run_dir / "config.json").read_text())["identity"]
@@ -324,6 +331,7 @@ def test_notes_are_private_and_submit_cannot_dispatch(tmp_path):
 def test_final_turn_failures_are_not_generations(tmp_path, result, status):
     def respond(_, payload):
         assert "tools" not in payload
+        assert payload["messages"][-1] == {"role": "user", "content": FINALIZATION_INSTRUCTION}
         return 200, result
 
     with mock_server(respond) as url:

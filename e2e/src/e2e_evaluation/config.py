@@ -6,6 +6,8 @@ from pathlib import Path
 
 from shared.evaluation.config import JudgeRunConfig, api_base_url, api_key, flag, integer, seconds
 
+DEFAULT_WORKERS = 30
+
 
 @dataclass(frozen=True)
 class E2EConfig:
@@ -17,7 +19,7 @@ class E2EConfig:
     embedding_index_model: str = ""
     embedding_key: str = field(default="", repr=False)
     embedding_timeout: float = 600
-    workers: int = 4
+    workers: int = DEFAULT_WORKERS
     search_threads: int = 1
     max_steps: int = 24
     context_window: int = 131072
@@ -57,7 +59,7 @@ class E2EConfig:
             embedding_index_model=env.get("EMBEDDING_INDEX_MODEL", "").strip(),
             embedding_key=api_key(env, "EMBEDDING"),
             embedding_timeout=seconds(env, "EMBEDDING_TIMEOUT_SECONDS", config.api_timeout),
-            workers=integer(env, "WORKERS", 4, maximum=64),
+            workers=integer(env, "WORKERS", DEFAULT_WORKERS, maximum=64),
             search_threads=integer(env, "SEARCH_THREADS", 1, maximum=8),
             max_steps=integer(env, "MAX_STEPS", 24), context_window=context_window,
             reasoning_field=replay_field, save_reasoning=flag(env, "SAVE_REASONING_CONTENT", "1"),

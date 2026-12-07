@@ -64,13 +64,15 @@ def _e2e_identity(config: E2EConfig, corpus: CorpusSnapshot) -> dict:
         "embedding": {"base_url": config.embedding_url, "model": model, "timeout_seconds": config.embedding_timeout},
         "tools_sha256": canonical_hash(CONCLUSION_TOOLS),
         "agent_resources": {"workers": config.workers, "search_threads": config.search_threads,
+                            "generator_concurrency": config.run.generator.concurrency,
                             "batch_size": config.run.batch_size, "max_steps": config.max_steps,
                             "context_window": config.context_window, "reasoning_field": config.reasoning_field,
                             "save_reasoning_content": config.save_reasoning},
     }
 
 
-def _start_workers(stack: ExitStack, config: E2EConfig, identity: dict, skill: str) -> ProcessPoolExecutor:
+def _start_workers(stack: ExitStack, config: E2EConfig, identity: dict, skill: str,
+                   worker_count: int) -> ProcessPoolExecutor:
     from shared.legal_harness.manager import CorpusManager
 
     endpoint = config.run.generator
@@ -90,7 +92,7 @@ def _start_workers(stack: ExitStack, config: E2EConfig, identity: dict, skill: s
                     "context_window": config.context_window, "save_reasoning": config.save_reasoning,
                     "verbosity": config.verbosity}
     return stack.enter_context(ProcessPoolExecutor(
-        max_workers=config.workers, mp_context=context, initializer=_init_worker,
+        max_workers=worker_count, mp_context=context, initializer=_init_worker,
         initargs=(database, agent_options, task_options),
     ))
 
@@ -256,8 +258,11 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
     run_config = config.run
     targets = list(journal.samples.values())
     needs_agent = run_config.mode == "full" and len(journal.generations) < len(targets)
+    worker_count = (
+        min(config.workers, run_config.generator.concurrency, run_config.batch_size) if needs_agent else 0
+    )
     with ExitStack() as stack:
-        pool = _start_workers(stack, config, identity, skill) if needs_agent else None
+        pool = _start_workers(stack, config, identity, skill, worker_count) if worker_count else None
         gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="E2E agent",
                                           position=0, unit="case", dynamic_ncols=True, disable=None)) if pool else None
         judge_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.evaluations), desc="CMDRS Judge",
@@ -280,7 +285,7 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
                 batch = targets[start:start + run_config.batch_size]
                 if pool is not None:
                     await bounded_map([sample for sample in batch if sample.doc_name not in journal.generations],
-                                      config.workers, generate)
+                                      worker_count, generate)
                 await bounded_map([sample for sample in batch if sample.doc_name in journal.generations
                                    and sample.doc_name not in journal.evaluations], run_config.judge.concurrency, evaluate)
                 summarize("running")

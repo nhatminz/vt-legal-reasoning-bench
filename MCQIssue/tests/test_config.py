@@ -6,8 +6,8 @@ from mcq_issue.config import Config
 def test_defaults():
     config = Config.from_env({})
     assert config.limit is None and config.expected_count == 524
-    assert config.batch_size == config.concurrency == 100
-    assert config.generator.max_output_tokens == 32768
+    assert config.batch_size == config.concurrency == 30
+    assert config.generator.max_output_tokens == 65536
     assert config.generator.thinking == {} and not config.save_reasoning
     assert config.generator.model == "Qwen/Qwen3-4B"
     assert "api_key" not in config.generator.request_settings()

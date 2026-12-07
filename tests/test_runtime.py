@@ -29,6 +29,12 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
                "conclusion": conclusion_config, "e2e": lambda env: E2EConfig.from_env(env).run}
     direct = loaders[task]({})
     assert direct.input_path == BENCHMARK_ROOT / project / "input" / filename
+    assert direct.generator.max_output_tokens == 65536 and direct.batch_size == 30
+    if task == "issue":
+        assert direct.concurrency == 30
+    else:
+        assert direct.generator.concurrency == direct.judge.concurrency == 30
+        assert direct.judge.max_output_tokens == 65536
     expected_output = BENCHMARK_ROOT / project / "outputs"
     if task == "e2e":
         expected_output /= "free"
@@ -38,7 +44,9 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     probe.write_text(
         '#!/bin/bash\n'
         'printf "%s\\n" "$@" "$BENCHMARK_ROOT" "$PROJECT_ROOT" "$INPUT_JSONL" "$OUTPUT_DIR" '
-        '"${CORPUS_DIR-unset}" "${JUDGE_MODEL-unset}" "${E2E_STRATEGY-unset}" "$LIMIT"\n',
+        '"${CORPUS_DIR-unset}" "${JUDGE_MODEL-unset}" "${E2E_STRATEGY-unset}" "$LIMIT" '
+        '"$GENERATOR_MAX_OUTPUT_TOKENS" "$GENERATOR_CONCURRENCY" "$BATCH_SIZE" '
+        '"${JUDGE_MAX_OUTPUT_TOKENS-unset}" "${JUDGE_CONCURRENCY-unset}" "${WORKERS-unset}"\n',
         encoding="utf-8",
     )
     probe.chmod(0o755)
@@ -48,21 +56,32 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     assert defaults[:6] == ["-m", module, str(BENCHMARK_ROOT), str(BENCHMARK_ROOT / project),
                             str(direct.input_path), str(expected_output)]
     assert (defaults[7] == "unset") is (task == "issue")
+    assert defaults[10:13] == ["65536", "30", "30"]
+    assert defaults[13:15] == (["unset", "unset"] if task == "issue" else ["65536", "30"])
+    assert defaults[15] == ("30" if task == "e2e" else "unset")
     if task == "e2e":
         assert defaults[6] == str(BENCHMARK_ROOT / "e2e/input/vietnamese-legal-corpus")
         assert defaults[8] == "free"
 
     benchmark = tmp_path / "benchmark"
     input_path, output = tmp_path / "selected.jsonl", tmp_path / "custom outputs"
+    overrides = {"GENERATOR_MAX_OUTPUT_TOKENS": "1024", "GENERATOR_CONCURRENCY": "5", "BATCH_SIZE": "7"}
+    if task != "issue":
+        overrides.update(JUDGE_MAX_OUTPUT_TOKENS="2048", JUDGE_CONCURRENCY="4")
+    if task == "e2e":
+        overrides["WORKERS"] = "3"
     dispatched = subprocess.check_output(
         ["bash", str(ROOT / "scripts/evaluate.sh"), task], cwd=tmp_path, text=True,
         env={"PYTHON_BIN": str(probe), "BENCHMARK_ROOT": str(benchmark), "INPUT_JSONL": str(input_path),
-             "OUTPUT_DIR": str(output), "LIMIT": "10", "E2E_STRATEGY": "irac", "CORPUS_DIR": str(tmp_path / "external")},
+             "OUTPUT_DIR": str(output), "LIMIT": "10", "E2E_STRATEGY": "irac", "CORPUS_DIR": str(tmp_path / "external"),
+             **overrides},
     ).splitlines()
     assert dispatched[2:6] == [str(benchmark), str(benchmark / project), str(input_path), str(output)]
-    assert dispatched[-1] == "10"
+    assert dispatched[9:13] == ["10", "1024", "5", "7"]
+    assert dispatched[13:15] == (["unset", "unset"] if task == "issue" else ["2048", "4"])
     if task == "e2e":
         assert dispatched[6] == str(tmp_path / "external") and dispatched[8] == "irac"
+        assert dispatched[15] == "3"
 
 
 def test_e2e_finds_checkout_sources_with_an_active_external_venv(tmp_path):
@@ -156,3 +175,15 @@ def test_embedding_alias_requires_same_index_model():
 def test_e2e_execution_config(key, value):
     with pytest.raises(ValueError, match=key):
         E2EConfig.from_env({key: value})
+
+
+def test_e2e_generator_budget_leaves_room_for_context():
+    default = E2EConfig.from_env({})
+    assert default.workers == 30
+    assert default.context_window == 131072
+    assert default.run.generator.max_output_tokens < default.context_window
+
+    with pytest.raises(ValueError, match="GENERATOR_MAX_OUTPUT_TOKENS must be smaller than CONTEXT_WINDOW"):
+        E2EConfig.from_env({"CONTEXT_WINDOW": "65536"})
+    override = E2EConfig.from_env({"CONTEXT_WINDOW": "65536", "GENERATOR_MAX_OUTPUT_TOKENS": "32768"})
+    assert override.run.generator.max_output_tokens == 32768

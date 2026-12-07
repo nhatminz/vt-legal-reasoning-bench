@@ -69,7 +69,8 @@ def test_default_endpoints_and_explicit_thinking_controls():
     assert default.output_dir.name == "outputs" and default.output_dir.parent.name == "LegalConclusion"
     assert default.limit is None
     assert default.generator.parameters == {} and default.generator.response_format is None
-    assert default.generator.concurrency == default.judge.concurrency == default.batch_size == 100
+    assert default.generator.concurrency == default.judge.concurrency == default.batch_size == 30
+    assert default.generator.max_output_tokens == default.judge.max_output_tokens == 65536
     assert default.judge.parameters == {}
 
     qwen = load_config({"GENERATOR_THINKING_MODE": "qwen3_off", "JUDGE_MODEL": "meta-llama/Llama-3"})

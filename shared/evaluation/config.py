@@ -17,6 +17,9 @@ GENERATOR_MODEL = "Qwen/Qwen3-4B"
 JUDGE_MODEL = "DeepSeek-V4.1-Flash-1017"
 JUDGE_URL = "http://172.29.116.48:8000/v1"
 APPLICATION_JUDGE_URL = "http://172.29.62.173:8000/v1"
+DEFAULT_MAX_OUTPUT_TOKENS = 65536
+DEFAULT_CONCURRENCY = 30
+DEFAULT_BATCH_SIZE = 30
 DEEPSEEK_EFFORTS = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
 REQUEST_FIELDS = {
     "base_url", "model", "messages", "tools", "tool_choice", "functions", "function_call", "max_tokens",
@@ -221,13 +224,12 @@ class Endpoint:
             response_format = response_format or "json_schema"
             if response_format not in {"json_schema", "json_object", "none"}:
                 raise ValueError("JUDGE_RESPONSE_FORMAT must be json_schema, json_object or none")
-        default_tokens = 4096 if task == "e2e" else 65536 if judge and task == "LegalConclusion" else 32768
         # LegalApplication originally used one MAX_OUTPUT_TOKENS for both roles.
         token_key = f"{role}_MAX_OUTPUT_TOKENS"
         if task == "LegalApplication" and token_key not in env and env.get("MAX_OUTPUT_TOKENS"):
             token_key = "MAX_OUTPUT_TOKENS"
-        return cls(url, model, api_key(env, role), integer(env, token_key, default_tokens),
-                   integer(env, f"{role}_CONCURRENCY", 4 if task == "e2e" else 100) if judge or task != "e2e" else 1,
+        return cls(url, model, api_key(env, role), integer(env, token_key, DEFAULT_MAX_OUTPUT_TOKENS),
+                   integer(env, f"{role}_CONCURRENCY", DEFAULT_CONCURRENCY),
                    parameters, response_format)
 
     def request_settings(self) -> dict:
@@ -280,7 +282,7 @@ class JudgeRunConfig:
             task, benchmark, project, input_path, output, Path(origin).resolve() if origin else None,
             run_identifier(env, resume), mode, resume, limit,
             integer(env, "EXPECTED_COUNT", 1) if env.get("EXPECTED_COUNT") else None,
-            integer(env, "BATCH_SIZE", 16 if task == "e2e" else 100),
+            integer(env, "BATCH_SIZE", DEFAULT_BATCH_SIZE),
             Endpoint.from_env(env, "GENERATOR", task) if mode == "full" else None,
             Endpoint.from_env(env, "JUDGE", task) if mode != "validate-only" else None,
             seconds(env, "API_TIMEOUT_SECONDS", 600 if task == "e2e" else 1800),
