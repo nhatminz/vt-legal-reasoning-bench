@@ -172,16 +172,17 @@ def run_lock(path: Path):
         yield
 
 
-def prepare_run(config, *, protected: tuple[Path, ...] = (), extra_files: tuple[str, ...] = ()) -> None:
+def prepare_run(config, *, protected: tuple[Path, ...] = (), extra_files: tuple[str, ...] = (),
+                source_files: tuple[Path, ...] = ()) -> None:
     path = config.run_dir
-    source_paths = [config.input_path]
+    source_paths = [config.input_path, *source_files]
     generation_source = getattr(config, "generation_path", None)
     if generation_source is not None:
         source_paths += [generation_source, generation_source.with_name("config.json").resolve()]
     if any(source.is_relative_to(path.resolve()) for source in source_paths):
         raise ValueError("Input and source artifacts must be outside the destination run directory")
     input_folders = [config.benchmark_root / name / "input" for name in
-                     ("MCQIssue", "LegalApplication", "LegalConclusion", "e2e")]
+                     ("MCQIssue", "LegalApplication", "LegalConclusion", "e2e", "RuleRecall")]
     input_folders.append(config.project_root / "input")
     if any(path.resolve().is_relative_to(folder.resolve()) for folder in (*input_folders, *protected)):
         raise ValueError("The run directory must be outside all input and corpus directories")

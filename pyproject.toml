@@ -22,7 +22,7 @@ test = ["pytest>=8,<10"]
 [tool.setuptools]
 packages = [
     "shared", "shared.evaluation", "shared.legal_harness",
-    "mcq_issue", "legal_application", "legal_conclusion_evaluation", "e2e_evaluation",
+    "mcq_issue", "legal_application", "legal_conclusion_evaluation", "e2e_evaluation", "rule_recall",
 ]
 
 [tool.setuptools.package-dir]
@@ -30,14 +30,16 @@ mcq_issue = "MCQIssue/src/mcq_issue"
 legal_application = "LegalApplication/src/legal_application"
 legal_conclusion_evaluation = "LegalConclusion/src/legal_conclusion_evaluation"
 e2e_evaluation = "e2e/src/e2e_evaluation"
+rule_recall = "RuleRecall/src/rule_recall"
 
 [tool.setuptools.package-data]
 mcq_issue = ["prompts/*.txt"]
 legal_application = ["prompts/*.txt", "schemas/*.json"]
 legal_conclusion_evaluation = ["prompts/*.txt", "schemas/*.json"]
 e2e_evaluation = ["prompts/*.md"]
+rule_recall = ["prompts/*.md"]
 
 [tool.pytest.ini_options]
-testpaths = ["MCQIssue/tests", "LegalApplication/tests", "LegalConclusion/tests", "e2e/tests", "tests"]
-pythonpath = [".", "MCQIssue/src", "LegalApplication/src", "LegalConclusion/src", "e2e/src"]
+testpaths = ["MCQIssue/tests", "LegalApplication/tests", "LegalConclusion/tests", "e2e/tests", "RuleRecall/tests", "tests"]
+pythonpath = [".", "MCQIssue/src", "LegalApplication/src", "LegalConclusion/src", "e2e/src", "RuleRecall/src"]
 addopts = "--import-mode=importlib"

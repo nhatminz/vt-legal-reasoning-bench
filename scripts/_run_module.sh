@@ -14,6 +14,6 @@ if [[ -z "$python_bin" ]]; then
   fi
 fi
 
-source_path="${CODE_ROOT}:${CODE_ROOT}/MCQIssue/src:${CODE_ROOT}/LegalApplication/src:${CODE_ROOT}/LegalConclusion/src:${CODE_ROOT}/e2e/src"
+source_path="${CODE_ROOT}:${CODE_ROOT}/MCQIssue/src:${CODE_ROOT}/LegalApplication/src:${CODE_ROOT}/LegalConclusion/src:${CODE_ROOT}/e2e/src:${CODE_ROOT}/RuleRecall/src"
 export PYTHONPATH="${source_path}${PYTHONPATH:+:${PYTHONPATH}}"
 exec "$python_bin" -m "$1"

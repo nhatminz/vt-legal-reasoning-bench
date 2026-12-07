@@ -1,0 +1,72 @@
+"""Run case agents in worker processes with one corpus service per run."""
+
+from __future__ import annotations
+
+import multiprocessing
+import shlex
+import sys
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
+from importlib.util import find_spec
+
+from shared.evaluation.storage import canonical_hash
+
+from .chat import ChatClient
+from .manager import CorpusManager
+
+_worker_database = None
+_worker_client = None
+_worker_task = None
+_worker_options = None
+
+
+def agent_identity(config, corpus, run, tools) -> dict:
+    model = config.served_embedding_model(corpus.manifest["embedding_model"])
+    return {
+        "corpus": {"snapshot_sha256": canonical_hash(corpus.hashes), "file_sha256": corpus.hashes,
+                   "version": corpus.manifest["version"], "embedding_model": corpus.manifest["embedding_model"]},
+        "embedding": {"base_url": config.embedding_url, "model": model, "timeout_seconds": config.embedding_timeout},
+        "tools_sha256": canonical_hash(tools),
+        "agent_resources": {"workers": config.workers, "search_threads": config.search_threads,
+                            "generator_concurrency": run.generator.concurrency, "batch_size": run.batch_size,
+                            "max_steps": config.max_steps, "context_window": config.context_window,
+                            "reasoning_field": config.reasoning_field, "save_reasoning_content": config.save_reasoning},
+    }
+
+
+def _init_worker(database, client_options, task, task_options) -> None:
+    global _worker_database, _worker_client, _worker_task, _worker_options
+    _worker_database = database
+    _worker_client = ChatClient(**client_options)
+    _worker_task = task
+    _worker_options = task_options
+
+
+def run_worker(prompt: str) -> dict:
+    return _worker_task(prompt, _worker_database, _worker_client, **_worker_options)
+
+
+def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, skill: str,
+                        worker_count: int, task, *, redaction_keys: tuple[str, ...] = ()) -> ProcessPoolExecutor:
+    if find_spec("faiss") is None:
+        raise ValueError(f"FAISS is required for legal retrieval. Install it with "
+                         f"{shlex.quote(sys.executable)} -m pip install 'faiss-cpu>=1.7.4,<2'")
+    endpoint = run.generator
+    context = multiprocessing.get_context("spawn")
+    manager = stack.enter_context(CorpusManager(ctx=context))
+    embedding = {"base_url": config.embedding_url, "model": embedding_model, "api_key": config.embedding_key,
+                 "timeout": config.embedding_timeout, "max_retries": run.api_max_retries, "backoff": run.retry_backoff}
+    database = manager.database(str(config.corpus_dir), embedding, config.search_threads)
+    client_options = {
+        "base_url": endpoint.base_url, "model": endpoint.model, "api_key": endpoint.api_key,
+        "timeout": run.api_timeout, "max_tokens": endpoint.max_output_tokens, "extra_body": endpoint.parameters,
+        "max_retries": run.api_max_retries, "backoff": run.retry_backoff, "reasoning_field": config.reasoning_field,
+        "redaction_keys": (config.embedding_key, *redaction_keys),
+    }
+    task_options = {"skill": skill, "workspace_root": run.run_dir / "workspaces", "max_steps": config.max_steps,
+                    "context_window": config.context_window, "save_reasoning": config.save_reasoning,
+                    "verbosity": config.verbosity}
+    return stack.enter_context(ProcessPoolExecutor(
+        max_workers=worker_count, mp_context=context, initializer=_init_worker,
+        initargs=(database, client_options, task, task_options),
+    ))

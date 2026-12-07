@@ -10,6 +10,7 @@ dist/
 /LegalApplication/input/
 /LegalConclusion/input/
 /MCQIssue/input/
+/RuleRecall/input/
 /e2e/input/
 **/outputs/
 vietnamese-legal-corpus/

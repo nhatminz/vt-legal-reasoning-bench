@@ -1,17 +1,18 @@
 # VT Legal Reasoning Benchmark
 
-Repository evaluation cho bốn tác vụ đoán định tư pháp Việt Nam.
+Repository evaluation cho năm tác vụ đoán định tư pháp Việt Nam.
 
 | Lệnh điều phối | Task | Đầu vào của model | Metric |
 | --- | --- | --- | --- |
 | `issue` | MCQIssue | `question`, `options` | Sample-averaged F1 |
+| `recall` | RuleRecall | Chuỗi `input` từ dataset Lebench | Macro F1 theo trích dẫn, thêm điểm cấp văn bản |
 | `application` | LegalApplication | `facts_clean`, `issues`, `rules` | IMRS (rubric v4) |
 | `conclusion` | LegalConclusion | `facts_clean`, `issues`, `rules`, `application` | CMDRS |
 | `e2e` | End-to-End Judicial Conclusion | `facts_clean` và kết quả từ công cụ trong phiên | CMDRS |
 
 ## Bố cục và cài đặt
 
-Mỗi task có `src/`, `scripts/` và `tests/`. `shared/evaluation/` chứa cấu hình, API, retry và lưu checkpoint. `shared/legal_harness/` chứa native tool calling, workspace, client embedding và corpus process. Rule Conclusion và E2E dùng chung schema, kiểm tra criterion và hàm tính CMDRS.
+Mỗi task có `src/`, `scripts/` và `tests/`. `shared/evaluation/` chứa cấu hình, API, retry và lưu checkpoint. Rule Recall và E2E dùng chung native tool calling, workspace, client embedding và tiến trình FAISS trong `shared/legal_harness/`. Rule Conclusion và E2E dùng chung schema, kiểm tra criterion và hàm tính CMDRS.
 
 Cài một môi trường Python 3.10 trở lên trên Linux. Ví dụ dùng Python 3.12.
 
@@ -28,6 +29,9 @@ Scripts xác định `CODE_ROOT` từ vị trí của chính script và nạp pa
 ```text
 BENCHMARK_ROOT/
 ├── MCQIssue/input/mcq.jsonl
+├── RuleRecall/input/
+│   ├── rule_recal_latest.jsonl
+│   └── vietnamese-legal-corpus/
 ├── LegalApplication/input/rule_application_latest.jsonl
 ├── LegalConclusion/input/rule_conclusion_latest.jsonl
 └── e2e/input/
@@ -39,18 +43,18 @@ BENCHMARK_ROOT/
         └── data/train-*.jsonl.gz
 ```
 
-`BENCHMARK_ROOT`, `INPUT_JSONL`, `OUTPUT_DIR` và `CORPUS_DIR` có thể được truyền qua môi trường. `PROJECT_ROOT` mặc định là thư mục runtime của task. `OUTPUT_DIR` là thư mục cha của `RUN_ID`. MCQ mặc định kiểm tra 524 record, với `EXPECTED_COUNT` có thể cấu hình cho một input khác. Cả bốn task đều kiểm tra toàn bộ JSONL trước khi chọn các dòng theo `LIMIT`.
+`BENCHMARK_ROOT`, `INPUT_JSONL`, `OUTPUT_DIR` và `CORPUS_DIR` có thể được truyền qua môi trường. `PROJECT_ROOT` mặc định là thư mục runtime của task. `OUTPUT_DIR` là thư mục cha của `RUN_ID`. MCQ mặc định kiểm tra 524 record, với `EXPECTED_COUNT` có thể cấu hình cho một input khác. Mỗi task đều kiểm tra toàn bộ JSONL trước khi chọn các dòng theo `LIMIT`.
 
 ## Endpoints và thinking
 
-Khai báo `GENERATOR_BASE_URL`, `GENERATOR_MODEL` và `GENERATOR_API_KEY` theo server OpenAI-compatible đã triển khai. Ba task dùng rubric có nhóm `JUDGE_*` độc lập. E2E thêm `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` và `EMBEDDING_API_KEY`. Model phải khớp tên được endpoint phục vụ. Các URL có thể có hậu tố `/v1`. Lấy API key từ môi trường triển khai.
+Khai báo `GENERATOR_BASE_URL`, `GENERATOR_MODEL` và `GENERATOR_API_KEY` theo server OpenAI-compatible đã triển khai. Ba task dùng rubric có nhóm `JUDGE_*` độc lập. Rule Recall và E2E thêm `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` và `EMBEDDING_API_KEY`. Model phải khớp tên được endpoint phục vụ. Các URL có thể có hậu tố `/v1`. Lấy API key từ môi trường triển khai.
 
 | Vai trò | URL mặc định | Model mặc định |
 | --- | --- | --- |
 | Generator | `http://127.0.0.1:8001/v1` | `Qwen/Qwen3-4B` |
 | Judge của Application | `http://172.29.62.173:8000/v1` | `DeepSeek-V4.1-Flash-1017` |
 | Judge của Conclusion và E2E | `http://172.29.116.48:8000/v1` | `DeepSeek-V4.1-Flash-1017` |
-| Embedding của E2E | `http://172.29.131.136:8001/v1` | `Nemotron-3-Embed-8B-BF16` |
+| Embedding của Rule Recall và E2E | `http://172.29.131.136:8001/v1` | `Nemotron-3-Embed-8B-BF16` |
 
 Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa chỉ mẫu. Hãy đặt URL theo từng dịch vụ thực tế, đặc biệt nếu chat và embedding được phục vụ trên hai port khác nhau.
 
@@ -58,9 +62,9 @@ Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa c
 - Với DeepSeek V4 trên vLLM, dùng `on`, `off`, `low`, `high`, `xhigh`, `max` hoặc số nguyên 1–100. Các mức có tên tương ứng 25, 50, 75, 100. Tiền tố `deepseek_vllm_` được hỗ trợ. `GENERATOR_REASONING_EFFORT` và `JUDGE_REASONING_EFFORT` đặt ngân sách riêng cho role đang bật thinking. Để tái lập mức Judge của mã nguồn cũ, đặt `JUDGE_THINKING_MODE=xhigh` cho Application hoặc `max` cho Conclusion.
 - Với Qwen3, dùng `qwen3_on` hoặc `qwen3_off`.
 - `GENERATOR_MAX_OUTPUT_TOKENS` và `JUDGE_MAX_OUTPUT_TOKENS` mặc định là 65536 token mỗi request. Context của từng endpoint cần đủ cho prompt và ngân sách output. Điều chỉnh biến của role tương ứng nếu endpoint có giới hạn thấp hơn.
-- Ở các task dùng rubric, `GENERATOR_EXTRA_BODY` và `JUDGE_EXTRA_BODY` nhận JSON object. Ví dụ `'{"chat_template_kwargs":{"thinking":true,"reasoning_effort":50}}'` cho DeepSeek V4 vLLM. Khi dùng extra body cho thinking, để trống các biến thinking của role đó. Những trường điều khiển protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
+- Rule Recall và các task dùng rubric hỗ trợ `GENERATOR_EXTRA_BODY`. Các task có Judge cũng hỗ trợ `JUDGE_EXTRA_BODY`. Cả hai nhận JSON object, ví dụ `'{"chat_template_kwargs":{"thinking":true,"reasoning_effort":50}}'` cho DeepSeek V4 vLLM. Khi dùng extra body cho thinking, để trống các biến thinking của role đó. Những trường điều khiển protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
 - `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra kết quả với schema cục bộ và có `JUDGE_JSON_RETRIES` lần sửa JSON, sau lời gọi đầu tiên.
-- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `JUDGE_CONCURRENCY` mặc định là 30. Generation và Judge xử lý từng batch theo giới hạn concurrency của role. Với E2E, số worker generation còn bị giới hạn bởi `WORKERS`, mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
+- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `JUDGE_CONCURRENCY` mặc định là 30. Generation và Judge xử lý từng batch theo giới hạn concurrency của role. Với Rule Recall và E2E, số worker generation còn bị giới hạn bởi `WORKERS`, mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
 
 ## Chạy tác vụ
 
@@ -68,6 +72,7 @@ Từ checkout đã cài package, dùng dispatcher hoặc gọi các script trong
 
 ```bash
 LIMIT=10 bash scripts/evaluate.sh issue
+LIMIT=10 bash scripts/evaluate.sh recall
 LIMIT=10 bash scripts/evaluate.sh application
 LIMIT=10 bash scripts/evaluate.sh conclusion
 LIMIT=10 E2E_STRATEGY=free bash scripts/evaluate.sh e2e
@@ -78,6 +83,7 @@ LIMIT=10 E2E_STRATEGY=irac bash scripts/evaluate.sh e2e
 
 ```bash
 LIMIT=all bash MCQIssue/scripts/evaluate_mcq.sh
+LIMIT=all bash RuleRecall/scripts/evaluate_rule_recall.sh
 LIMIT=all bash LegalApplication/scripts/run_application.sh
 LIMIT=all bash LegalConclusion/scripts/evaluate_conclusion.sh
 LIMIT=all E2E_STRATEGY=free bash e2e/scripts/evaluate_e2e.sh
@@ -86,11 +92,28 @@ LIMIT=all E2E_STRATEGY=irac bash e2e/scripts/evaluate_e2e.sh
 
 `MODE=validate-only` kiểm tra dữ liệu và ghi summary mà không gọi endpoint hoặc mở index. Nếu run trả về exit code 1 do điểm chưa đủ, đọc `summary.json` để xem điểm hiện có, độ phủ và trạng thái từng nhóm lỗi.
 
+## Rule Recall
+
+Dataset `RuleRecall/input/rule_recal_latest.jsonl` theo định dạng Lebench. Mỗi record có `id` hoặc `doc_name`, chuỗi `input` và mảng trích dẫn `expected_answer`. `category` và `difficulty` là metadata tùy chọn. Agent nhận `input` và có thể truy xuất corpus ở `RuleRecall/input/vietnamese-legal-corpus`. Agent nộp trích dẫn bằng `submit_rules`, ví dụ `Điều 114 Luật Tố tụng hành chính 2010`. Runner giữ tool nộp bài đến lượt `MAX_STEPS`.
+
+Scorer Lebench cho điểm cấp Điều và cấp văn bản theo phần thông tin có trong tham chiếu. Summary có macro và micro precision, recall, F1, số lượt gọi tool và thống kê theo category. `rule_recall_score` là alias của macro F1 cấp Điều. Theo cách tính của Lebench, case có tham chiếu hợp lệ mà agent chưa nộp được trích dẫn được chấm như nộp danh sách rỗng. Case thiếu tham chiếu có thể so khớp được ghi nhận riêng. `RESUME=1` tiếp tục các case còn thiếu và thử lại case gặp lỗi kỹ thuật.
+
+Mỗi run lưu `rule_recall_results.jsonl`, `summary.json`, `config.json`, `run.log` và trace trong `conversations/`. Có thể chấm lại file kết quả của runner này hoặc của Lebench bằng scorer cục bộ.
+
+```bash
+MODE=validate-only bash scripts/evaluate.sh recall
+LIMIT=10 RUN_ID=recall-b200 bash scripts/evaluate.sh recall
+RESUME=1 LIMIT=10 RUN_ID=recall-b200 bash scripts/evaluate.sh recall
+MODE=score-only RUN_ID=recall-rescore \
+  RESULTS_JSONL="${BENCHMARK_ROOT:-/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench}/RuleRecall/outputs/recall-b200/rule_recall_results.jsonl" \
+  bash scripts/evaluate.sh recall
+```
+
 ## E2E-Free và E2E-IRAC
 
 Free cho phép agent tự chọn cách giải và quyết định khi nào cần tra cứu. IRAC yêu cầu agent xác định vấn đề, truy xuất và đọc căn cứ pháp luật, áp dụng luật vào tình tiết rồi kết luận. Yêu cầu tra cứu ở bước R là một phần của khác biệt trong system prompt. Hai chế độ chạy cùng agent loop, Judge, tool schemas, corpus, retry và ngân sách khi dùng cùng cấu hình. Thứ tự lấy mẫu theo JSONL, còn artifacts được ghi khi từng worker hoàn thành. Judge chấm nội dung kết luận cuối cùng theo rubric CMDRS và dùng gold issues, rules, application làm tham chiếu.
 
-E2E dùng snapshot FAISS-only version 4 của Lebench, với ID map và các shard được đánh số liên tục. Runner kiểm tra manifest và hash các file corpus để xác minh resume. Tiến trình corpus nạp FAISS và ID map một lần. Mỗi văn bản được đọc từ shard và kiểm tra ID theo vị trí khi truy xuất. Embedding giữ query prefix và phép chuẩn hóa L2 từ Lebench. Corpus tham chiếu có index khoảng 2,8 GB. Cấp thêm RAM cho ID map, các worker và các phản hồi công cụ lớn.
+Rule Recall và E2E dùng định dạng snapshot FAISS-only version 4 của Lebench, với ID map và các shard được đánh số liên tục. Runner kiểm tra manifest và hash các file corpus để xác minh resume. Mỗi run có một tiến trình corpus nạp FAISS và ID map dùng chung cho các worker. Mỗi văn bản được đọc từ shard và kiểm tra ID theo vị trí khi truy xuất. Embedding giữ query prefix và phép chuẩn hóa L2 từ Lebench. Corpus tham chiếu có index khoảng 2,8 GB. Cấp thêm RAM cho ID map, các worker và các phản hồi công cụ lớn.
 
 `EMBEDDING_MODEL` là tên model được gửi đến API. `EMBEDDING_INDEX_MODEL` là tên checkpoint đã tạo các vector trong `index.faiss`. Tên checkpoint phải khớp trường `embedding_model` trong `manifest.json`. Cấu hình B200 mặc định ghép alias `Nemotron-3-Embed-8B-BF16` với checkpoint `nvidia/Nemotron-3-Embed-8B-BF16`. Nếu dùng alias khác, đặt `EMBEDDING_INDEX_MODEL` theo manifest và phục vụ cùng trọng số. Đặt `EMBEDDING_MODEL=""` để gửi trực tiếp tên trong manifest. Runner xác minh tên checkpoint và hình dạng vector, còn trọng số được cấu hình trên embedding server.
 
@@ -161,7 +184,3 @@ python3.12 -m venv .venv
 MODE=validate-only bash scripts/evaluate.sh e2e
 LIMIT=10 RUN_ID=irac-b200 E2E_STRATEGY=irac bash scripts/evaluate.sh e2e
 ```
-
-## Mở rộng Rule Recall
-
-Một task Rule Recall sau này có thể dùng lại `CorpusManager`, `APIEmbedder`, `ToolSession` và native tool schemas từ `shared/legal_harness/`. Task mới tự định nghĩa dataset, prompt, tập tool được phép và scoring. `doc_name` hoặc `id` cùng các bản ghi điểm theo sample là dữ liệu để ghép các task khi benchmark có đủ các bước của IRAC.

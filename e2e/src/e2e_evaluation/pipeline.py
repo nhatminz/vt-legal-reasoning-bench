@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import multiprocessing
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
@@ -23,16 +22,12 @@ from shared.evaluation.storage import (
     atomic_json, canonical_hash, file_hash, implementation_hash, prepare_run, read_object, run_lock, sha256,
 )
 from shared.evaluation.workflow import bounded_map, run_log
-from shared.legal_harness.chat import CONCLUSION_TOOLS, ChatClient
+from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
+from shared.legal_harness.workers import agent_identity, run_worker, start_agent_workers
 
 from .agent import run_task
 from .config import E2EConfig
-
-_WORKER_DATABASE = None
-_WORKER_CLIENT = None
-_WORKER_OPTIONS = None
-
 
 @lru_cache
 def strategy_prompt(strategy: str) -> str:
@@ -44,57 +39,14 @@ def strategy_prompt(strategy: str) -> str:
     return content
 
 
-def _init_worker(database, client_options, task_options) -> None:
-    global _WORKER_DATABASE, _WORKER_CLIENT, _WORKER_OPTIONS
-    _WORKER_DATABASE = database
-    _WORKER_CLIENT = ChatClient(**client_options)
-    _WORKER_OPTIONS = task_options
-
-
-def _run_worker(facts: str) -> dict:
-    return run_task(facts, _WORKER_DATABASE, _WORKER_CLIENT, **_WORKER_OPTIONS)
-
-
 def _e2e_identity(config: E2EConfig, corpus: CorpusSnapshot) -> dict:
-    model = config.served_embedding_model(corpus.manifest["embedding_model"])
-    return {
-        "e2e_strategy": config.strategy,
-        "corpus": {"snapshot_sha256": canonical_hash(corpus.hashes), "file_sha256": corpus.hashes,
-                   "version": corpus.manifest["version"], "embedding_model": corpus.manifest["embedding_model"]},
-        "embedding": {"base_url": config.embedding_url, "model": model, "timeout_seconds": config.embedding_timeout},
-        "tools_sha256": canonical_hash(CONCLUSION_TOOLS),
-        "agent_resources": {"workers": config.workers, "search_threads": config.search_threads,
-                            "generator_concurrency": config.run.generator.concurrency,
-                            "batch_size": config.run.batch_size, "max_steps": config.max_steps,
-                            "context_window": config.context_window, "reasoning_field": config.reasoning_field,
-                            "save_reasoning_content": config.save_reasoning},
-    }
+    return {"e2e_strategy": config.strategy, **agent_identity(config, corpus, config.run, CONCLUSION_TOOLS)}
 
 
 def _start_workers(stack: ExitStack, config: E2EConfig, identity: dict, skill: str,
                    worker_count: int) -> ProcessPoolExecutor:
-    from shared.legal_harness.manager import CorpusManager
-
-    endpoint = config.run.generator
-    context = multiprocessing.get_context("spawn")
-    manager = stack.enter_context(CorpusManager(ctx=context))
-    embedding = {"base_url": config.embedding_url, "model": identity["embedding"]["model"],
-                 "api_key": config.embedding_key, "timeout": config.embedding_timeout,
-                 "max_retries": config.run.api_max_retries, "backoff": config.run.retry_backoff}
-    database = manager.database(str(config.corpus_dir), embedding, config.search_threads)
-    agent_options = {
-        "base_url": endpoint.base_url, "model": endpoint.model, "api_key": endpoint.api_key,
-        "timeout": config.run.api_timeout, "max_tokens": endpoint.max_output_tokens,
-        "extra_body": endpoint.parameters, "max_retries": config.run.api_max_retries, "backoff": config.run.retry_backoff,
-        "reasoning_field": config.reasoning_field, "redaction_keys": (config.embedding_key, config.run.judge.api_key),
-    }
-    task_options = {"skill": skill, "workspace_root": config.run_dir / "workspaces", "max_steps": config.max_steps,
-                    "context_window": config.context_window, "save_reasoning": config.save_reasoning,
-                    "verbosity": config.verbosity}
-    return stack.enter_context(ProcessPoolExecutor(
-        max_workers=worker_count, mp_context=context, initializer=_init_worker,
-        initargs=(database, agent_options, task_options),
-    ))
+    return start_agent_workers(stack, config, config.run, identity["embedding"]["model"], skill, worker_count,
+                               run_task, redaction_keys=(config.run.judge.api_key,))
 
 
 def _check_output_dir(path: Path) -> None:
@@ -271,7 +223,7 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
                                     extra_redaction_keys=(config.embedding_key,)) as judge:
             async def generate(sample):
                 # The worker receives only the visible facts, never a dataset row.
-                result = await asyncio.wrap_future(pool.submit(_run_worker, sample.model_input["facts_clean"]))
+                result = await asyncio.wrap_future(pool.submit(run_worker, sample.model_input["facts_clean"]))
                 _save_attempt(journal, sample, result)
                 gen_bar.set_postfix(saved=len(journal.generations), refresh=False)
                 gen_bar.update()

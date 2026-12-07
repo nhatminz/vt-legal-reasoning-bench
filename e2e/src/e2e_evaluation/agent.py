@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
-from shared.evaluation.api import RequestFailure, TOKEN_FIELDS, TRUNCATED_FINISH_REASONS, redact, redact_json
-from shared.evaluation.storage import strict_json
+from shared.evaluation.api import RequestFailure, TRUNCATED_FINISH_REASONS, redact, redact_json
 from shared.legal_harness.chat import CONCLUSION_TOOLS
-from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession, tool_metrics
+from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession
+from shared.legal_harness.session import conversation_log, dispatch_calls, response_token_count, session_metrics
 
-_RETRIEVAL_TOOLS = {"search_legal_rules", "get_legal_rule", "check_validity", "check_relationship"}
-_TOOL_FILE_FIELDS = {"create_file": ("path", "content"), "append_file": ("path", "content"), "read_file": ("path",)}
 FINALIZATION_INSTRUCTION = (
     "Ngân sách sử dụng công cụ đã kết thúc. Không tiếp tục gọi công cụ hoặc tìm kiếm thêm thông tin. "
     "Dựa trên tình tiết đầu vào, các thông tin đã thu thập và kết quả xử lý trước đó, hãy tiếp tục và hoàn thành "
@@ -54,9 +50,7 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
         calls.extend({"step": step, **call} for call in requests)
         messages.append(assistant)
         finish = requests[-1]["finish_reason"]
-        usage = requests[-1]["usage"]
-        total = max(usage.get("total_tokens", 0), usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0))
-        if total > context_window:
+        if response_token_count(requests[-1]["usage"]) > context_window:
             status, error, failure_type = "context_overflow", "Reported tokens exceeded CONTEXT_WINDOW", "technical"
             break
         if finish in TRUNCATED_FINISH_REASONS:
@@ -76,39 +70,11 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
         if not active_tools:
             break
 
-        for call in tool_calls:
-            function = call["function"]
-            action = function["name"]
-            tool_started = time.monotonic()
-            try:
-                arguments = strict_json(function["arguments"])
-                if action not in CONCLUSION_TOOL_NAMES or not isinstance(arguments, dict):
-                    raise ValueError("Unknown tool or invalid arguments")
-                for field in _TOOL_FILE_FIELDS.get(action, ()):
-                    if isinstance(arguments.get(field), str):
-                        arguments[field] = redact(arguments[field], keys)
-                observation = session.dispatch(action, arguments)
-            except RequestFailure as exc:
-                observation = {"error": redact(str(exc), keys), "error_type": exc.kind}
-            except Exception as exc:
-                observation = {"error": redact(f"{type(exc).__name__}: {exc}", keys)}
-            trace.append({"step": step, "call_id": call["id"], "action": action, "tool_called": True,
-                          "observation": observation, "latency_seconds": time.monotonic() - tool_started})
-            messages.append({"role": "tool", "tool_call_id": call["id"],
-                             "content": json.dumps(observation, ensure_ascii=False, allow_nan=False)})
+        dispatch_calls(session, tool_calls, step, keys, trace, messages)
 
-    metrics = tool_metrics(trace)
-    metrics.update(
-        llm_steps=steps, tool_counts=dict(Counter(row["action"] for row in trace)),
-        retrieval_errors=sum(row["action"] in _RETRIEVAL_TOOLS and "error" in row["observation"] for row in trace),
-        latency_seconds=time.monotonic() - started,
-        token_usage={key: sum(call.get("usage", {}).get(key, 0) for call in calls) for key in TOKEN_FIELDS},
-    )
-    saved_messages = messages if save_reasoning else [
-        {key: value for key, value in message.items() if key != "reasoning_content"} for message in messages
-    ]
     return redact_json({
         "status": status, "failure_type": None if error is None else failure_type, "error": error,
-        "answer": answer, "calls": calls, "metrics": metrics, "workspace": str(session.workspace.relative_to(workspace_root.parent)),
-        "conversation": {"messages": saved_messages, "tools": CONCLUSION_TOOLS, "tool_trace": trace},
+        "answer": answer, "calls": calls, "metrics": session_metrics(trace, calls, steps, started),
+        "workspace": session.workspace.relative_to(workspace_root.parent).as_posix(),
+        "conversation": conversation_log(messages, CONCLUSION_TOOLS, trace, save_reasoning=save_reasoning),
     }, keys)
