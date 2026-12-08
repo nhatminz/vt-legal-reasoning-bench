@@ -9,6 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 
 from .config import CONFIG_ENV, CONFIG_FILENAME, E2E_STRATEGIES, TASK_MODULES, runner_environment
+from .launch import launch
 
 RECALL_ALIASES = ("rule-recall", "rule_recall")
 E2E_ALIASES = {"e2e-free": "free", "e2e-irac": "irac", "irac": "irac"}
@@ -51,6 +52,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         env = runner_environment(task, args.config, os.environ, overrides, strategy=args.strategy or alias_strategy)
         # Replace the launcher so that signals and exit codes go directly through the existing runner.
-        os.execve(sys.executable, [sys.executable, "-m", TASK_MODULES[task]], env)
+        launch(TASK_MODULES[task], env)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

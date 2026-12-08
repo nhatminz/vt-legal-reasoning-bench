@@ -18,7 +18,7 @@
 # RETRY_BACKOFF_SECONDS = 2
 # MODE = "full"
 # LIMIT = "all"
-# RUN_ID = ""
+# RUN_ID = ""  # Để trống để tự ghép timestamp UTC và GENERATOR_MODEL.
 # RESUME = false
 
 [issue]

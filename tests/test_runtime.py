@@ -56,7 +56,8 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     probe = tmp_path / "python probe"
     probe.write_text(
         '#!/bin/bash\n'
-        'printf "%s\\n" "$@" "$BENCHMARK_ROOT" "$PROJECT_ROOT" "$INPUT_JSONL" "$OUTPUT_DIR" '
+        '[[ "$1" == -m && "$2" == vt_legal_reasoning.launch ]] || exit 1\n'
+        'printf "%s\\n" "$1" "$3" "$BENCHMARK_ROOT" "$PROJECT_ROOT" "$INPUT_JSONL" "$OUTPUT_DIR" '
         '"${CORPUS_DIR-unset}" "${JUDGE_MODEL-unset}" "${E2E_STRATEGY-unset}" "$LIMIT" '
         '"$GENERATOR_MAX_OUTPUT_TOKENS" "$GENERATOR_CONCURRENCY" "$BATCH_SIZE" '
         '"${JUDGE_MAX_OUTPUT_TOKENS-unset}" "${JUDGE_CONCURRENCY-unset}" "${WORKERS-unset}" '
@@ -128,9 +129,9 @@ from pathlib import Path
 import os
 import sys
 
-assert sys.argv[1:] == ["-m", "e2e_evaluation"]
+assert sys.argv[1:] == ["-m", "vt_legal_reasoning.launch", "e2e_evaluation"]
 root = Path(os.environ["CHECKOUT"])
-for module in ("e2e_evaluation", "legal_conclusion_evaluation", "shared"):
+for module in ("vt_legal_reasoning", "e2e_evaluation", "legal_conclusion_evaluation", "shared"):
     assert Path(find_spec(module).origin).is_relative_to(root)
 print("checkout sources found")
 ' "$@"

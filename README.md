@@ -191,6 +191,8 @@ Score-only dùng parser xác định và tính lại điểm MCQ tại chỗ. L�
 
 Run được lưu tại `$BENCHMARK_ROOT/<task>/outputs/$RUN_ID/` hoặc `$BENCHMARK_ROOT/e2e/outputs/$E2E_STRATEGY/$RUN_ID/`. Các artifacts chính gồm `config.json` cho provenance, `generations.jsonl` cho response của model, `evaluations.jsonl` cho kết quả từng case, `errors.jsonl` cho lỗi và retry, `summary.json` cho điểm và coverage, và `run.log` cho tiến độ. E2E bổ sung `conversations/` và `workspaces/`, cùng telemetry về công cụ, steps, token usage, latency và lỗi theo giai đoạn.
 
+Khi `RUN_ID` để trống, CLI và shell script tự ghép timestamp UTC tới microsecond với `GENERATOR_MODEL`. Ví dụ `Qwen/Qwen3-4B` cho `20261208T042007.123456Z-Qwen-Qwen3-4B`. Ký tự như `/` được thay bằng `-` để tên nằm trong một thư mục. Đặt `RUN_ID` hoặc `--run-id` để dùng tên riêng. Khi resume, truyền lại đúng `RUN_ID` của run đã có.
+
 ## Deploy lên B200
 
 Đồng bộ code vào thư mục tách khỏi dữ liệu. Ví dụ `b200` là SSH host alias và thư mục cài code trên server là `~/vt-legal-reasoning-bench-code`.

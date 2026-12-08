@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -82,25 +83,36 @@ def test_config_errors_name_the_file(tmp_path, toml, error):
         runner_environment("issue", path, {}, {})
 
 
-def test_irac_alias_and_cli_resume_flags(tmp_path, monkeypatch):
+@pytest.mark.parametrize("run_id", [None, "fresh"])
+def test_irac_alias_and_cli_resume_flags(tmp_path, monkeypatch, run_id):
     path = tmp_path / "eval.toml"
-    path.write_text('[e2e.irac]\nCONTEXT_WINDOW = 500000\n', encoding="utf-8")
+    path.write_text('[e2e.irac]\nCONTEXT_WINDOW = 500000\nGENERATOR_MODEL = "org/DeepSeek-V4.1 Flash"\n', encoding="utf-8")
     monkeypatch.setenv("E2E_STRATEGY", "free")
     monkeypatch.setenv("RESUME", "1")
+    monkeypatch.delenv("RUN_ID", raising=False)
+    monkeypatch.delenv("GENERATOR_MODEL", raising=False)
 
     def handoff(executable, command, env):
         assert executable == sys.executable and command == [sys.executable, "-m", "e2e_evaluation"]
         assert env["E2E_STRATEGY"] == "irac" and env["CONTEXT_WINDOW"] == "500000"
-        assert env["MODE"] == "validate-only" and env["RESUME"] == "0" and env["RUN_ID"] == "fresh"
+        assert env["MODE"] == "validate-only" and env["RESUME"] == "0"
+        if run_id is None:
+            assert re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-org-DeepSeek-V4\.1-Flash", env["RUN_ID"])
+        else:
+            assert env["RUN_ID"] == run_id
         raise SystemExit(0)
 
-    monkeypatch.setattr("vt_legal_reasoning.cli.os.execve", handoff)
+    monkeypatch.setattr("vt_legal_reasoning.launch.os.execve", handoff)
+    args = ["--task", "irac", "--config", str(path), "--mode", "validate-only", "--no-resume"]
+    if run_id is not None:
+        args += ["--run-id", run_id]
     with pytest.raises(SystemExit) as result:
-        main(["--task", "irac", "--config", str(path), "--mode", "validate-only", "--no-resume", "--run-id", "fresh"])
+        main(args)
     assert result.value.code == 0
 
 
-def test_cli_resumes_legacy_issue_run_from_another_directory(tmp_path):
+@pytest.mark.parametrize("run_id", [None, "legacy"])
+def test_cli_resumes_shell_issue_run_from_another_directory(tmp_path, run_id):
     runtime = tmp_path / "runtime"
     project = runtime / "MCQIssue"
     input_path = project / "input/mcq.jsonl"
@@ -110,17 +122,24 @@ def test_cli_resumes_legacy_issue_run_from_another_directory(tmp_path):
     input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
     cwd = tmp_path / "work"
     cwd.mkdir()
-    env = {"BENCHMARK_ROOT": str(runtime), "MODE": "validate-only", "EXPECTED_COUNT": "1", "RUN_ID": "legacy"}
+    env = {"BENCHMARK_ROOT": str(runtime), "MODE": "validate-only", "EXPECTED_COUNT": "1",
+           "GENERATOR_MODEL": "Qwen/Qwen3-4B"}
+    if run_id is not None:
+        env["RUN_ID"] = run_id
     subprocess.run(["bash", str(ROOT / "scripts/evaluate.sh"), "issue"], cwd=cwd,
                    env={**env, "PYTHON_BIN": sys.executable}, capture_output=True, check=True, text=True)
-    run_dir = project / "outputs/legacy"
+    run_dir, = (project / "outputs").iterdir()
+    if run_id is None:
+        assert re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-Qwen-Qwen3-4B", run_dir.name)
+    else:
+        assert run_dir.name == run_id
     snapshot = (run_dir / "config.json").read_bytes()
     path = cwd / CONFIG_FILENAME
     path.write_text(f'[common]\nBENCHMARK_ROOT = {json.dumps(str(runtime))}\n[issue]\nEXPECTED_COUNT = 1\n',
                     encoding="utf-8")
     result = subprocess.run(
         [sys.executable, "-m", "vt_legal_reasoning", "--task", "issue", "--mode", "validate-only",
-         "--run-id", "legacy", "--resume"],
+         "--run-id", run_dir.name, "--resume"],
         cwd=cwd, env={"PYTHONPATH": f"{ROOT}:{ROOT / 'MCQIssue/src'}"}, capture_output=True, check=True, text=True,
     )
     assert "input_validated" in result.stdout
