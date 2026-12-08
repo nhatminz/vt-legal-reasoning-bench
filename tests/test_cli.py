@@ -17,15 +17,18 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_configuration_layers_and_mode_specific_settings(tmp_path):
     path = tmp_path / "eval.toml"
     path.write_text(
-        '[common]\nLIMIT = 10\nBATCH_SIZE = 8\nGENERATOR_THINKING_MODE = "qwen3_on"\n'
+        '[common]\nLIMIT = 10\nBATCH_SIZE = 8\n'
+        'GENERATOR_EXTRA_BODY = { chat_template_kwargs = { enable_thinking = true, force_nonempty_content = true } }\n'
         '[issue]\nEXPECTED_COUNT = 42\n'
         '[e2e]\nE2E_STRATEGY = "irac"\nBATCH_SIZE = 6\nMAX_STEPS = 64\n'
         '[e2e.free]\nLIMIT = 5\n'
-        '[e2e.irac]\nCONTEXT_WINDOW = 500000\nSAVE_REASONING_CONTENT = false\nGENERATOR_THINKING_MODE = ""\n',
+        '[e2e.irac]\nGENERATOR_CONTEXT_WINDOW = 500000\nSAVE_REASONING_CONTENT = false\nGENERATOR_EXTRA_BODY = {}\n',
         encoding="utf-8",
     )
     issue = runner_environment("issue", path, {}, {})
-    assert issue == {"LIMIT": "10", "BATCH_SIZE": "8", "GENERATOR_THINKING_MODE": "qwen3_on", "EXPECTED_COUNT": "42"}
+    extra_body = {"chat_template_kwargs": {"enable_thinking": True, "force_nonempty_content": True}}
+    assert json.loads(issue.pop("GENERATOR_EXTRA_BODY")) == extra_body
+    assert issue == {"LIMIT": "10", "BATCH_SIZE": "8", "EXPECTED_COUNT": "42"}
 
     irac = E2EConfig.from_env(runner_environment("e2e", path, {}, {}))
     assert irac.strategy == "irac" and irac.context_window == 500000 and irac.max_steps == 64
@@ -35,9 +38,9 @@ def test_configuration_layers_and_mode_specific_settings(tmp_path):
     process = {"E2E_STRATEGY": "free", "BATCH_SIZE": "4", "GENERATOR_API_KEY": "fixture-key"}
     free = E2EConfig.from_env(runner_environment("e2e", path, process, {"LIMIT": "2"}))
     assert free.strategy == "free" and free.run.limit == 2 and free.run.batch_size == 4
-    assert free.save_reasoning and free.context_window == 262144
+    assert free.save_reasoning and free.context_window is None
     assert free.run.generator.api_key == "fixture-key"
-    assert free.run.generator.parameters == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert free.run.generator.parameters == extra_body
     assert runner_environment("e2e", path, {}, {}, strategy="free")["LIMIT"] == "5"
     assert runner_environment("e2e", path, process, {}, strategy="irac")["E2E_STRATEGY"] == "irac"
 
@@ -68,7 +71,8 @@ def test_config_discovery_order(tmp_path, monkeypatch):
     ('[common]\nPYTHONPATH = "/wrong/path"\n', "unknown setting"),
     ('[irac]\nLIMIT = 2\n', "unknown section"),
     ('[e2e.irac]\nE2E_STRATEGY = "free"\n', "Set E2E_STRATEGY"),
-    ('[common]\nGENERATOR_EXTRA_BODY = {}\n', "must be a string"),
+    ('[common]\nGENERATOR_EXTRA_BODY = []\n', "must be a string"),
+    ('[common]\nGENERATOR_EXTRA_BODY = { temperature = nan }\n', "JSON-compatible"),
     ('[common\nLIMIT = 2\n', "Expected"),
 ])
 def test_config_errors_name_the_file(tmp_path, toml, error):

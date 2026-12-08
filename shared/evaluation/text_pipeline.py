@@ -6,10 +6,11 @@ from contextlib import AsyncExitStack
 from tqdm import tqdm
 
 from .api import EvaluationClient, RequestFailure
+from .context import log_contexts, resolve_contexts
 from .journal import JudgeJournal, check_expected_count, make_snapshot, read_source
 from .judging import JudgeProtocol, evaluate_sample
 from .storage import file_hash, prepare_run, run_lock
-from .workflow import bounded_map, run_log
+from .workflow import bounded_map, pipelined_batches, run_log
 
 
 async def run_text(config, samples, digest: str, *, generator_messages, judge: JudgeProtocol, prompts: dict,
@@ -20,6 +21,7 @@ async def run_text(config, samples, digest: str, *, generator_messages, judge: J
     source = read_source(config, samples, digest)
     names = source.identity["selected_ids"] if source is not None else list(samples)
     selected = {name: samples[name] for name in names[:config.limit]}
+    config = await resolve_contexts(config, generator_transport=generator_transport, judge_transport=judge_transport)
     snapshot = make_snapshot(config, digest, len(samples), selected, source, metric=metric,
                              implementation=implementation, prompts=prompts, schema=judge.schema,
                              additional_identity=additional_identity)
@@ -29,6 +31,7 @@ async def run_text(config, samples, digest: str, *, generator_messages, judge: J
                                score_field=score_field, main_score=main_score, category_of=category_of)
         logger.info("Run start id=%s mode=%s input=%d selected=%d fingerprint=%s",
                     config.run_id, config.mode, len(samples), len(selected), snapshot["run_fingerprint"])
+        log_contexts(config, logger)
         try:
             if file_hash(config.input_path) != digest:
                 raise ValueError("Input dataset changed during validation")
@@ -82,11 +85,14 @@ async def _execute(config, journal, generator_messages, protocol, generator_tran
             judge_bar.set_postfix(saved=len(journal.evaluations), refresh=False)
             judge_bar.update()
 
-        for start in range(0, len(targets), config.batch_size):
-            batch = targets[start:start + config.batch_size]
+        async def generate_batch(batch):
             if generator is not None:
                 await bounded_map([sample for sample in batch if sample.doc_name not in journal.generations],
                                   config.generator.concurrency, generate)
+
+        async def judge_batch(batch):
             await bounded_map([sample for sample in batch if sample.doc_name in journal.generations
                                and sample.doc_name not in journal.evaluations], config.judge.concurrency, evaluate)
             journal.summarize("running")
+
+        await pipelined_batches(targets, config.batch_size, generate_batch, judge_batch)

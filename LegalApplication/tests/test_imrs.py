@@ -124,7 +124,8 @@ def test_imrs_full_partial_resume_and_rejudge(tmp_path):
     original = path.read_bytes()
     config = load_config({"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "runs"),
                           "RUN_ID": "full", "API_MAX_RETRIES": "0", "RETRY_BACKOFF_SECONDS": "0",
-                          "BATCH_SIZE": "1", "JUDGE_JSON_RETRIES": "1"})
+                          "BATCH_SIZE": "1", "JUDGE_JSON_RETRIES": "1",
+                          "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_CONTEXT_WINDOW": "262144"})
 
     def generate(request):
         body = json.loads(request.content)

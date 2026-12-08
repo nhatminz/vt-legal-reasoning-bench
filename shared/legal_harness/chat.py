@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from shared.evaluation.api import completion_message, response_usage
 from shared.evaluation.config import REQUEST_FIELDS, api_base_url
+from shared.evaluation.context import output_token_budget
 
 from .harness import CONCLUSION_TOOL_NAMES, TOOL_SPECS
 from .network import post_json
@@ -86,7 +87,7 @@ def assistant_message(raw):
 
 class ChatClient:
     def __init__(self, base_url, model, api_key="EMPTY", timeout=600, max_tokens=4096, extra_body=None,
-                 max_retries=3, backoff=2, reasoning_field="omit", redaction_keys=()):
+                 max_retries=3, backoff=2, reasoning_field="omit", redaction_keys=(), context_window=None):
         if extra_body is None:
             extra_body = {}
         if not isinstance(extra_body, dict):
@@ -98,6 +99,7 @@ class ChatClient:
         self.url = api_base_url(base_url, "GENERATOR_BASE_URL") + "/chat/completions"
         self.model, self.api_key = model, api_key
         self.timeout, self.max_tokens = timeout, max_tokens
+        self.context_window = context_window
         self.extra_body = dict(extra_body)
         self.max_retries, self.backoff = max_retries, backoff
         self.reasoning_field = reasoning_field
@@ -111,7 +113,8 @@ class ChatClient:
                 wire[self.reasoning_field] = message.get("reasoning_content", "")
             wire_messages.append(wire)
         payload = {"model": self.model, "messages": wire_messages,
-                   "max_tokens": self.max_tokens, "stream": False, **self.extra_body}
+                   "max_tokens": output_token_budget(self.max_tokens, self.context_window),
+                   "stream": False, **self.extra_body}
         if tools:
             payload.update(tools=tools, tool_choice="auto")
 
@@ -121,7 +124,7 @@ class ChatClient:
                     and finish in {None, "stop"}):
                 raise ValueError("Chat response is missing assistant content")
             assistant = assistant_message(message)
-            call.update(finish_reason=finish, usage=response_usage(envelope), max_tokens=self.max_tokens)
+            call.update(finish_reason=finish, usage=response_usage(envelope))
             if (finish not in {None, "stop", "length", "max_tokens", "max_output_tokens",
                                "content_filter", "tool_calls", "function_call"}
                     or finish == "tool_calls" and not assistant.get("tool_calls")):
@@ -129,4 +132,4 @@ class ChatClient:
             return assistant
 
         return post_json(self.url, payload, api_key=self.api_key, timeout=self.timeout, max_retries=self.max_retries,
-                         backoff=self.backoff, validate=validate, keys=self.redaction_keys)
+                         backoff=self.backoff, validate=validate, keys=self.redaction_keys, context_window=self.context_window)

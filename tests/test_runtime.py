@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 
 from e2e_evaluation.config import E2EConfig
@@ -13,6 +15,7 @@ from legal_conclusion_evaluation.pipeline import load_config as conclusion_confi
 from mcq_issue.config import Config as IssueConfig
 from rule_recall.config import RecallConfig
 from shared.evaluation.config import BENCHMARK_ROOT, Endpoint
+from shared.evaluation.context import resolve_contexts
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = {
@@ -36,6 +39,7 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     direct = loaders[task]({})
     assert direct.input_path == BENCHMARK_ROOT / project / "input" / filename
     assert direct.generator.max_output_tokens == tokens and direct.batch_size == concurrency
+    assert direct.generator.context_window is None
     if task == "issue":
         assert direct.concurrency == concurrency
     else:
@@ -43,6 +47,7 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     if has_judge:
         assert direct.judge.concurrency == concurrency
         assert direct.judge.max_output_tokens == tokens
+        assert direct.judge.context_window is None
     expected_output = BENCHMARK_ROOT / project / "outputs"
     if task == "e2e":
         expected_output /= "free"
@@ -57,7 +62,8 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
         '"${JUDGE_MAX_OUTPUT_TOKENS-unset}" "${JUDGE_CONCURRENCY-unset}" "${WORKERS-unset}" '
         '"${EMBEDDING_BASE_URL-unset}" "${EMBEDDING_MODEL-unset}" '
         '"${JUDGE_THINKING_MODE-unset}" "${JUDGE_REASONING_EFFORT-unset}" '
-        '"${MAX_STEPS-unset}" "${CONTEXT_WINDOW-unset}"\n',
+        '"${MAX_STEPS-unset}" "$GENERATOR_CONTEXT_WINDOW" "${JUDGE_CONTEXT_WINDOW-unset}" '
+        '"$GENERATOR_EXTRA_BODY" "${GENERATOR_THINKING_MODE-unset}" "${GENERATOR_REASONING_EFFORT-unset}"\n',
         encoding="utf-8",
     )
     probe.chmod(0o755)
@@ -72,20 +78,23 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     assert defaults[15] == ("100" if uses_harness else "unset")
     if uses_harness:
         assert defaults[6] == str(BENCHMARK_ROOT / project / "input/vietnamese-legal-corpus")
-        assert defaults[16:] == [
-            "http://172.29.131.136:8000/v1", "Nemotron-3-Embed-8B-BF16", "unset", "unset", "64", "262144",
+        assert defaults[16:21] == [
+            "http://172.29.131.136:8000/v1", "Nemotron-3-Embed-8B-BF16", "unset", "unset", "64",
         ]
+    assert defaults[21:] == ["auto", "auto" if has_judge else "unset", "", "unset", "unset"]
     if task == "e2e":
         assert defaults[8] == "free"
 
     benchmark = tmp_path / "benchmark"
     input_path, output = tmp_path / "selected.jsonl", tmp_path / "custom outputs"
-    overrides = {"GENERATOR_MAX_OUTPUT_TOKENS": "1024", "GENERATOR_CONCURRENCY": "5", "BATCH_SIZE": "7"}
+    extra_body = '{"chat_template_kwargs":{"enable_thinking":true,"force_nonempty_content":true}}'
+    overrides = {"GENERATOR_MAX_OUTPUT_TOKENS": "1024", "GENERATOR_CONCURRENCY": "5", "BATCH_SIZE": "7",
+                 "CONTEXT_WINDOW": "8192", "GENERATOR_EXTRA_BODY": extra_body}
     if has_judge:
-        overrides.update(JUDGE_MAX_OUTPUT_TOKENS="2048", JUDGE_CONCURRENCY="4")
+        overrides.update(JUDGE_MAX_OUTPUT_TOKENS="2048", JUDGE_CONCURRENCY="4", JUDGE_CONTEXT_WINDOW="16384")
     if uses_harness:
         overrides.update(WORKERS="3", EMBEDDING_BASE_URL="http://localhost:9000/v1", EMBEDDING_MODEL="",
-                         MAX_STEPS="9", CONTEXT_WINDOW="8192")
+                         MAX_STEPS="9")
     if task == "e2e":
         overrides.update(JUDGE_THINKING_MODE="off", JUDGE_REASONING_EFFORT="")
     dispatched = subprocess.check_output(
@@ -100,7 +109,8 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     if uses_harness:
         assert dispatched[6] == str(tmp_path / "external")
         assert dispatched[15:18] == ["3", "http://localhost:9000/v1", ""]
-        assert dispatched[20:] == ["9", "8192"]
+        assert dispatched[20] == "9"
+    assert dispatched[21:24] == ["8192", "16384" if has_judge else "unset", extra_body]
     if task == "e2e":
         assert dispatched[8] == "irac"
         assert dispatched[18:20] == ["off", ""]
@@ -141,9 +151,8 @@ print("checkout sources found")
     ('{"tools":[]}', "cannot override"),
     ('{"truncate_prompt_tokens":10}', "cannot override"),
     ('{"response_format":{"type":"json_object"}}', "cannot override"),
-    ('{"chat_template_kwargs":{"enable_thinking":"false"}}', "JSON boolean"),
-    ('{"chat_template_kwargs":{"thinking":false}}', "incompatible"),
-    ('{"chat_template_kwargs":{"reasoning_effort":101}}', "budget"),
+    ('{"chat_template_kwargs":[]}', "must be an object"),
+    ('{"extra_body":{"max_tokens":1}}', "cannot override"),
     ('{"x":{"api_key":"key"}}', "credentials"),
     ('{"x":NaN}', "valid JSON"),
     ('{"x":1,"x":2}', "valid JSON"),
@@ -158,14 +167,15 @@ def test_independent_thinking_and_shapes():
     options = {
         "GENERATOR_MODEL": "DeepSeek-V4",
         "GENERATOR_REASONING_EFFORT": "49",
-        "GENERATOR_EXTRA_BODY": '{"chat_template_kwargs":{"preserve_think":true},"temperature":0}',
+        "GENERATOR_EXTRA_BODY": '{"extra_body":{"chat_template_kwargs":{"enable_thinking":true,'
+                                '"force_nonempty_content":true,"reasoning_effort":"custom"},"temperature":0}}',
         "JUDGE_MODEL": "Qwen3",
         "JUDGE_THINKING_MODE": "qwen3_off",
         "JUDGE_EXTRA_BODY": '{"response_format":{"type":"json_object"},"seed":20}',
     }
     parsed = E2EConfig.from_env(options)
     assert parsed.run.generator.parameters == {
-        "chat_template_kwargs": {"thinking": True, "reasoning_effort": 49, "preserve_think": True},
+        "chat_template_kwargs": {"enable_thinking": True, "force_nonempty_content": True, "reasoning_effort": "custom"},
         "temperature": 0,
     }
     assert parsed.run.judge.parameters == {"chat_template_kwargs": {"enable_thinking": False}, "seed": 20}
@@ -173,8 +183,7 @@ def test_independent_thinking_and_shapes():
     assert "api_key" not in json.dumps(parsed.run.generator.request_settings())
     with pytest.raises(ValueError, match="conflicts"):
         E2EConfig.from_env({**options, "JUDGE_RESPONSE_FORMAT": "json_schema"})
-    with pytest.raises(ValueError, match="conflicts"):
-        E2EConfig.from_env({**options, "GENERATOR_EXTRA_BODY": '{"chat_template_kwargs":{"thinking":true}}'})
+    assert E2EConfig.from_env({**options, "GENERATOR_EXTRA_BODY": ""}).run.generator.parameters == {}
     with pytest.raises(ValueError, match="credentials"):
         Endpoint.from_env({"GENERATOR_API_KEY": "test-secret-key",
                            "GENERATOR_EXTRA_BODY": '{"metadata":"test-secret-key"}'}, "GENERATOR", "e2e")
@@ -210,7 +219,8 @@ def test_e2e_judge_thinking_default_and_overrides(env, expected):
 
 @pytest.mark.parametrize(("key", "value"), [
     ("E2E_STRATEGY", "wrong"), ("WORKERS", "101"), ("SEARCH_THREADS", "9"),
-    ("CONTEXT_WINDOW", "4096"), ("VERBOSITY", "2"), ("GENERATOR_REASONING_FIELD", "guess"),
+    ("CONTEXT_WINDOW", "1"), ("GENERATOR_CONTEXT_WINDOW", "guess"), ("JUDGE_CONTEXT_WINDOW", "-1"),
+    ("VERBOSITY", "2"), ("GENERATOR_REASONING_FIELD", "guess"),
 ])
 def test_e2e_execution_config(key, value):
     with pytest.raises(ValueError, match=key):
@@ -218,13 +228,27 @@ def test_e2e_execution_config(key, value):
 
 
 @pytest.mark.parametrize("config_type", [E2EConfig, RecallConfig])
-def test_agent_generator_budget_leaves_room_for_context(config_type):
+def test_agent_context_defaults_to_auto_with_manual_override(config_type):
     default = config_type.from_env({})
     assert default.workers == 100 and default.max_steps == 64
-    assert default.context_window == 262144
+    assert default.context_window is None
     assert getattr(default, "run", default).generator.max_output_tokens == 131072
 
-    with pytest.raises(ValueError, match="GENERATOR_MAX_OUTPUT_TOKENS must be smaller than CONTEXT_WINDOW"):
-        config_type.from_env({"CONTEXT_WINDOW": "131072"})
-    override = config_type.from_env({"CONTEXT_WINDOW": "65536", "GENERATOR_MAX_OUTPUT_TOKENS": "32768"})
-    assert getattr(override, "run", override).generator.max_output_tokens == 32768
+    override = config_type.from_env({"CONTEXT_WINDOW": "65536"})
+    assert override.context_window == 65536
+    assert config_type.from_env({"CONTEXT_WINDOW": "65536", "GENERATOR_CONTEXT_WINDOW": "auto"}).context_window is None
+
+
+def test_model_context_uses_manual_setting_and_ignores_another_models_metadata():
+    config = conclusion_config({"GENERATOR_MODEL": "missing", "JUDGE_CONTEXT_WINDOW": "8192"})
+
+    def generator(request):
+        assert request.method == "GET" and request.url.path == "/v1/models"
+        return httpx.Response(200, json={"data": [{"id": "another-model", "max_model_len": 4096}]})
+
+    resolved = asyncio.run(resolve_contexts(
+        config, generator_transport=httpx.MockTransport(generator),
+        judge_transport=httpx.MockTransport(lambda _: pytest.fail("Manual context must skip discovery")),
+    ))
+    assert resolved.generator.context_window is None
+    assert resolved.judge.context_window == 8192

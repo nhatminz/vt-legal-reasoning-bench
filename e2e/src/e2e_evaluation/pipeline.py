@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
@@ -16,12 +17,13 @@ from legal_conclusion_evaluation.data import read_dataset
 from legal_conclusion_evaluation.prompts import judge_protocol, judge_system
 from legal_conclusion_evaluation.scoring import CMDRS_METRIC
 from shared.evaluation.api import EvaluationClient, RequestFailure, TOKEN_FIELDS
+from shared.evaluation.context import log_contexts, resolve_contexts
 from shared.evaluation.journal import JudgeJournal, check_expected_count, make_snapshot, read_source
 from shared.evaluation.judging import evaluate_sample
 from shared.evaluation.storage import (
     atomic_json, canonical_hash, file_hash, implementation_hash, prepare_run, read_object, run_lock, sha256,
 )
-from shared.evaluation.workflow import bounded_map, run_log
+from shared.evaluation.workflow import bounded_map, pipelined_batches, run_log
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
 from shared.legal_harness.workers import agent_identity, run_worker, start_agent_workers
@@ -149,9 +151,10 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
     selected_ids = source.identity["selected_ids"] if source is not None else list(samples)
     selected = {name: samples[name] for name in selected_ids[:run_config.limit]}
     skill = strategy_prompt(config.strategy)
-    corpus = None
-    if run_config.mode == "full":
-        corpus = CorpusSnapshot.inspect(config.corpus_dir)
+    corpus = CorpusSnapshot.inspect(config.corpus_dir) if run_config.mode == "full" else None
+    run_config = await resolve_contexts(run_config, judge_transport=judge_transport)
+    config = replace(config, run=run_config)
+    if corpus is not None:
         extra_identity = _e2e_identity(config, corpus)
     elif source is not None:
         extra_identity = {name: source.identity[name]
@@ -176,6 +179,7 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
 
         logger.info("Run start id=%s strategy=%s mode=%s input=%d selected=%d fingerprint=%s",
                     config.run_id, config.strategy, run_config.mode, len(samples), len(selected), snapshot["run_fingerprint"])
+        log_contexts(run_config, logger)
         try:
             if file_hash(run_config.input_path) != digest:
                 raise ValueError("Input dataset changed during validation")
@@ -233,11 +237,14 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
                 judge_bar.set_postfix(saved=len(journal.evaluations), refresh=False)
                 judge_bar.update()
 
-            for start in range(0, len(targets), run_config.batch_size):
-                batch = targets[start:start + run_config.batch_size]
+            async def generate_batch(batch):
                 if pool is not None:
                     await bounded_map([sample for sample in batch if sample.doc_name not in journal.generations],
                                       worker_count, generate)
+
+            async def judge_batch(batch):
                 await bounded_map([sample for sample in batch if sample.doc_name in journal.generations
                                    and sample.doc_name not in journal.evaluations], run_config.judge.concurrency, evaluate)
                 summarize("running")
+
+            await pipelined_batches(targets, run_config.batch_size, generate_batch, judge_batch)

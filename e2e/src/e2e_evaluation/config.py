@@ -22,6 +22,10 @@ class E2EConfig(AgentSettings):
     def run_dir(self) -> Path:
         return self.run.run_dir
 
+    @property
+    def context_window(self) -> int | None:
+        return self.run.generator.context_window if self.run.generator else None
+
     @classmethod
     def from_env(cls, env=None) -> E2EConfig:
         env = os.environ if env is None else env
@@ -32,6 +36,5 @@ class E2EConfig(AgentSettings):
         corpus = Path(env.get("CORPUS_DIR") or config.benchmark_root / "e2e/input/vietnamese-legal-corpus").resolve()
         if config.mode != "full":
             return cls(config, strategy, corpus)
-        settings = cls.settings_from_env(env, max_output_tokens=config.generator.max_output_tokens,
-                                         api_timeout=config.api_timeout)
+        settings = cls.settings_from_env(env, api_timeout=config.api_timeout)
         return cls(config, strategy, corpus, **settings)

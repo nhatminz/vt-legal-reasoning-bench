@@ -27,6 +27,7 @@ def setup_run(tmp_path):
     def setup(rows, **settings):
         input_path = tmp_path / "input.jsonl"
         atomic_jsonl(input_path, rows)
+        settings.setdefault("GENERATOR_CONTEXT_WINDOW", "262144")
         return Config.from_env({"INPUT_JSONL": str(input_path), "OUTPUT_DIR": str(tmp_path / "outputs"),
                                 "EXPECTED_COUNT": str(len(rows)), "RUN_ID": "test-run",
                                 "RETRY_BACKOFF_SECONDS": "0", **settings})
@@ -74,10 +75,14 @@ def test_mock_smoke_metrics_and_payload(setup_run):
         sample(4, answer=["A", "C"], num_correct=2, muc_do="kho"),
         sample(5, category="Criminal"),
     ]
-    config = setup_run(rows, SAVE_REASONING_CONTENT="1", GENERATOR_THINKING_MODE="qwen3_on", BATCH_SIZE="4")
-    calls = []
+    config = setup_run(rows, SAVE_REASONING_CONTENT="1", BATCH_SIZE="4", GENERATOR_CONTEXT_WINDOW="auto",
+                       GENERATOR_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":true,"force_nonempty_content":true}}')
+    calls, metadata_calls = [], []
 
     def handler(request):
+        if request.method == "GET":
+            metadata_calls.append(request.url.path)
+            return httpx.Response(200, json={"data": [{"id": config.generator.model, "max_model_len": 1_048_576}]})
         index = request_index(request)
         row = rows[index]
         calls.append(index)
@@ -86,7 +91,7 @@ def test_mock_smoke_metrics_and_payload(setup_run):
         assert request.headers["X-Request-ID"] != row["id"]
         assert list(user) == ["question", "options"] and user == {key: row[key] for key in ("question", "options")}
         assert list(user["options"]) == list(row["options"])
-        assert body["chat_template_kwargs"] == {"enable_thinking": True}
+        assert body["chat_template_kwargs"] == {"enable_thinking": True, "force_nonempty_content": True}
         assert body["model"] == config.generator.model and body["max_tokens"] == 65536 and body["stream"] is False
         assert "response_format" not in body
         assert body["messages"][0]["role"] == "system" and "Chọn tất cả phương án đúng" in body["messages"][0]["content"]
@@ -97,6 +102,9 @@ def test_mock_smoke_metrics_and_payload(setup_run):
         return completion(raw, "length" if index == 3 else "stop", reasoning='{"answer":["B"]}')
 
     summary = execute(config, handler)
+    assert metadata_calls == ["/v1/models"]
+    snapshot = json.loads((config.run_dir / "config.json").read_bytes())
+    assert snapshot["identity"]["model_request"]["context_window"] == 1_048_576
     assert sorted(calls) == list(range(6))
     assert summary["status"] == "completed_with_technical_failures" and summary["evaluation_scope"] == "full_dataset"
     assert summary["issue_score"] == summary["macro_f1"] == pytest.approx(7 / 15)

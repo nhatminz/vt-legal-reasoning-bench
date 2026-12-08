@@ -8,6 +8,7 @@ import urllib.request
 from uuid import uuid4
 
 from shared.evaluation.api import RequestFailure, http_failure, redact, retry_delay, server_error_details
+from shared.evaluation.context import retry_output_budget
 from shared.evaluation.storage import strict_json
 
 
@@ -22,17 +23,21 @@ def urlopen_direct(request, timeout):
     return opener.open(request, timeout=timeout)
 
 
-def post_json(url, payload, *, api_key, timeout, max_retries, backoff, validate, keys=()):
+def post_json(url, payload, *, api_key, timeout, max_retries, backoff, validate, keys=(), context_window=None):
     keys = (*keys, api_key)
     calls = []
-    for attempt in range(max_retries + 1):
+    transient_retries = 0
+    adjusted = False
+    while True:
         request_id = uuid4().hex
         headers = {"Content-Type": "application/json", "X-Request-ID": request_id}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         request = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8"),
                                          headers=headers)
-        call = {"request_id": request_id, "attempt": attempt + 1}
+        call = {"request_id": request_id, "attempt": len(calls) + 1}
+        if "max_tokens" in payload:
+            call["max_tokens"] = payload["max_tokens"]
         calls.append(call)
         started = time.monotonic()
         retry_after = None
@@ -69,9 +74,17 @@ def post_json(url, payload, *, api_key, timeout, max_retries, backoff, validate,
 
         message = redact(message, keys)
         call.update(error_type=kind, error=message)
-        if not retryable or attempt == max_retries:
+        if (not adjusted and kind == "context_overflow" and "max_tokens" in payload
+                and call.get("status_code") in {400, 413, 422}):
+            budget = retry_output_budget(message, payload["max_tokens"], context_window)
+            if budget is not None:
+                call["retry_max_tokens"] = budget
+                payload = {**payload, "max_tokens": budget}
+                adjusted = True
+                continue
+        if not retryable or transient_retries == max_retries:
             raise RequestFailure(kind, message, calls)
-        delay = retry_delay(backoff, attempt, retry_after)
+        delay = retry_delay(backoff, transient_retries, retry_after)
         call["retry_delay_seconds"] = delay
+        transient_retries += 1
         time.sleep(delay)
-    raise AssertionError("Unreachable retry state")

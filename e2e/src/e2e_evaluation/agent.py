@@ -8,9 +8,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from shared.evaluation.api import RequestFailure, TRUNCATED_FINISH_REASONS, redact, redact_json
+from shared.evaluation.context import context_overflow_message
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession
-from shared.legal_harness.session import conversation_log, dispatch_calls, response_token_count, session_metrics
+from shared.legal_harness.session import conversation_log, dispatch_calls, session_metrics
 
 FINALIZATION_INSTRUCTION = (
     "Ngân sách sử dụng công cụ đã kết thúc. Không tiếp tục gọi công cụ hoặc tìm kiếm thêm thông tin. "
@@ -22,7 +23,7 @@ FINALIZATION_INSTRUCTION = (
 
 
 def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, max_steps: int,
-             context_window: int, save_reasoning: bool = True, verbosity: int = 0) -> dict:
+             context_window: int | None, save_reasoning: bool = True, verbosity: int = 0) -> dict:
     if not isinstance(facts, str) or not facts.strip():
         raise ValueError("E2E agent requires non-blank facts_clean")
     session = ToolSession(database, workspace_root, uuid4().hex, allowed_tools=CONCLUSION_TOOL_NAMES)
@@ -50,8 +51,8 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
         calls.extend({"step": step, **call} for call in requests)
         messages.append(assistant)
         finish = requests[-1]["finish_reason"]
-        if response_token_count(requests[-1]["usage"]) > context_window:
-            status, error, failure_type = "context_overflow", "Reported tokens exceeded CONTEXT_WINDOW", "technical"
+        if overflow := context_overflow_message(requests[-1]["usage"], context_window):
+            status, error, failure_type = "context_overflow", overflow, "technical"
             break
         if finish in TRUNCATED_FINISH_REASONS:
             status, error = "output_budget_failure", "Agent completion reached the output token budget"

@@ -48,12 +48,12 @@ E2E_STRATEGY = "free"
 WORKERS = 100
 
 [e2e.irac]
-CONTEXT_WINDOW = 400000  # Chọn theo giới hạn của endpoint Generator.
+GENERATOR_CONTEXT_WINDOW = "auto"
 ```
 
 CLI chọn file đầu tiên theo thứ tự `--config FILE`, `VT_LEGAL_REASONING_CONFIG`, `./vt-legal-reasoning.toml`, rồi `~/.config/vt-legal-reasoning/config.toml` (hoặc `$XDG_CONFIG_HOME/vt-legal-reasoning/config.toml`). File ở thư mục config người dùng cho phép chạy từ bất kỳ working directory nào. Nên dùng đường dẫn tuyệt đối cho runtime paths vì đường dẫn tương đối tính từ working directory.
 
-Thứ tự ghi đè từ thấp đến cao là mặc định trong code → `[common]` → task → mode E2E → biến môi trường → cờ CLI. Có thể dùng số và boolean TOML, chẳng hạn `MAX_STEPS = 64` và `RESUME = true`. Đặt `*_EXTRA_BODY` dưới dạng chuỗi JSON. Khai báo API key qua biến môi trường. CLI truyền các giá trị tới bộ kiểm tra cấu hình hiện tại của từng runner.
+Thứ tự ghi đè từ thấp đến cao là mặc định trong code → `[common]` → task → mode E2E → biến môi trường → cờ CLI. Có thể dùng số và boolean TOML, chẳng hạn `MAX_STEPS = 64` và `RESUME = true`. `*_EXTRA_BODY` nhận bảng TOML hoặc chuỗi JSON. Khai báo API key qua biến môi trường. CLI truyền các giá trị tới bộ kiểm tra cấu hình của từng runner.
 
 ## Dữ liệu runtime
 
@@ -91,13 +91,17 @@ Khai báo `GENERATOR_BASE_URL`, `GENERATOR_MODEL` và `GENERATOR_API_KEY` theo s
 
 Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa chỉ mẫu. Hãy đặt URL theo từng dịch vụ thực tế, đặc biệt nếu chat và embedding được phục vụ trên hai port khác nhau.
 
-- `GENERATOR_THINKING_MODE` và `GENERATOR_REASONING_EFFORT` mặc định để trống để dùng cấu hình endpoint. `default` và alias `none` cũng chọn cấu hình endpoint. Với Judge của E2E, runner mặc định bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng cấu hình endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác.
-- Với DeepSeek V4 trên vLLM, dùng `on`, `off`, `low`, `high`, `xhigh`, `max` hoặc số nguyên 1–100. Các mức có tên tương ứng 25, 50, 75, 100. Tiền tố `deepseek_vllm_` được hỗ trợ. `GENERATOR_REASONING_EFFORT` và `JUDGE_REASONING_EFFORT` đặt ngân sách riêng cho role đang bật thinking. Để tái lập mức Judge của mã nguồn cũ, đặt `JUDGE_THINKING_MODE=xhigh` cho Application hoặc `max` cho Conclusion.
-- Với Qwen3, dùng `qwen3_on` hoặc `qwen3_off` và để trống biến effort. Khi chọn `off` hoặc `default`, cũng để trống biến effort.
-- `GENERATOR_MAX_OUTPUT_TOKENS` của E2E và Rule Recall và `JUDGE_MAX_OUTPUT_TOKENS` của E2E mặc định là 131072 token (128k) mỗi request. Các task còn lại dùng mặc định 65536 token. Context của từng endpoint cần đủ cho prompt và ngân sách output. Điều chỉnh biến của role tương ứng nếu endpoint có giới hạn thấp hơn.
-- Rule Recall và các task dùng rubric hỗ trợ `GENERATOR_EXTRA_BODY`. Các task có Judge cũng hỗ trợ `JUDGE_EXTRA_BODY`. Cả hai nhận JSON object, ví dụ `'{"chat_template_kwargs":{"thinking":true,"reasoning_effort":50}}'` cho DeepSeek V4 vLLM. Khi dùng extra body cho thinking, để trống các biến thinking của role đó. Những trường điều khiển protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
+- `GENERATOR_EXTRA_BODY` áp dụng cho cả năm task. Điền các tham số thinking theo chat template của model đang serve. Chuỗi trống hoặc `{}` dùng mặc định endpoint. Các file `.sh` export biến này dưới dạng JSON, ví dụ `export GENERATOR_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":true,"force_nonempty_content":true}}'`. Trong TOML có thể dùng `GENERATOR_EXTRA_BODY = { chat_template_kwargs = { enable_thinking = true, force_nonempty_content = true } }`. Các trường protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
+- Với Judge của E2E, runner mặc định bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng mặc định endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác. DeepSeek V4 trên vLLM hỗ trợ `on`, `off`, `low`, `high`, `xhigh`, `max` và effort từ 1–100. Qwen3 hỗ trợ `qwen3_on` và `qwen3_off` với effort trống. Khi dùng `JUDGE_EXTRA_BODY` để điều khiển thinking, để trống hai biến thinking của Judge.
+- `GENERATOR_MAX_OUTPUT_TOKENS` của E2E và Rule Recall và `JUDGE_MAX_OUTPUT_TOKENS` của E2E mặc định là 131072 token (128k) mỗi request. Các task còn lại dùng mặc định 65536 token.
 - `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra kết quả với schema cục bộ và có `JUDGE_JSON_RETRIES` lần sửa JSON, sau lời gọi đầu tiên.
 - `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. Với Rule Recall và E2E, `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `WORKERS` mặc định là 100. Generation chạy tối đa theo giới hạn nhỏ nhất trong ba biến đó. E2E mặc định `JUDGE_CONCURRENCY=100`. Các task còn lại dùng batch và concurrency mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
+
+### Context theo endpoint
+
+`GENERATOR_CONTEXT_WINDOW` và `JUDGE_CONTEXT_WINDOW` mặc định là `auto`. Runner đọc `max_model_len` của model tương ứng từ `/v1/models` trên từng endpoint và lưu giới hạn đã nhận vào `config.json` và `run.log`. Với vLLM, đây là giới hạn do server cấu hình khi serve, tính cả prompt và output. [vLLM](https://docs.vllm.ai/en/latest/configuration/engine_args/#max-model-len)
+
+Endpoint thiếu thông tin context sẽ tự kiểm tra giới hạn của request. Khi biết chính xác giới hạn đang serve, có thể khai báo số token cho từng role. `CONTEXT_WINDOW` là tên cũ của cấu hình Generator và có hiệu lực khi chưa đặt `GENERATOR_CONTEXT_WINDOW`. Nếu endpoint từ chối vì tổng ngân sách vượt context và trả về số token prompt cụ thể, runner có thể thử lại một lần với `max_tokens` vừa phần còn lại. Runner gửi nguyên prompt và lưu ngân sách thực tế trong metadata của lần gọi. Nếu prompt đã chiếm hết context, mẫu được ghi nhận là `context_overflow`.
 
 ## Chạy tác vụ
 
@@ -114,10 +118,12 @@ Mỗi lệnh chạy một task. Dùng `--limit all` để chọn toàn bộ inpu
 
 ```bash
 vt-legal-reasoning --config /path/to/benchmark.toml --task issue --mode validate-only
-CONTEXT_WINDOW=400000 vt-legal-reasoning --task irac --run-id irac-400k
+GENERATOR_CONTEXT_WINDOW=auto JUDGE_CONTEXT_WINDOW=auto vt-legal-reasoning --task irac --run-id irac-auto
 ```
 
 Các script `.sh` vẫn dùng được từ checkout, ví dụ `LIMIT=10 bash scripts/evaluate.sh issue`. Chúng nạp source từ checkout và chọn Python theo thứ tự `PYTHON_BIN`, `VIRTUAL_ENV/bin/python`, `.venv/bin/python` của checkout, rồi `python3` trên `PATH`.
+
+Application, Conclusion và E2E ghi checkpoint của từng câu trả lời. Khi một batch đã sinh xong, Judge chấm batch đó trong lúc Generator xử lý batch tiếp theo. Hàng đợi giữ tối đa một batch chờ chấm và tạo backpressure khi Judge chậm hơn. Nếu cả hai vai trò dùng chung backend, các request từ hai pha có thể chạy đồng thời trên backend đó.
 
 ## Rule Recall
 
@@ -147,7 +153,7 @@ Chat endpoint phải hỗ trợ native OpenAI tool calls và trả `tool_calls` 
 
 `SEARCH_THREADS` mặc định là 1 và `MAX_STEPS` mặc định là 64 cho E2E và Rule Recall. Ở lượt `MAX_STEPS` của E2E, runner gỡ tools khỏi request và thêm một tin nhắn yêu cầu agent hoàn thành các bước còn lại theo system prompt và trả câu trả lời cuối cùng. Hướng dẫn này dùng chung cho Free và IRAC.
 
-`CONTEXT_WINDOW` của E2E và Rule Recall mặc định là 262144 token (256k) và phải lớn hơn `GENERATOR_MAX_OUTPUT_TOKENS`. Đặt giới hạn context tương ứng trên chat server. Runner gửi nguyên conversation, kiểm tra usage khi endpoint báo số token và ghi nhận lỗi context hoặc hết ngân sách output. Endpoint Judge có giới hạn context riêng và cần đủ chỗ cho cả prompt chấm và ngân sách output. Có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
+Có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
 
 ## Resume, judge-only và score-only
 

@@ -5,13 +5,11 @@
 # BENCHMARK_ROOT = "/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench"
 # GENERATOR_BASE_URL = "http://127.0.0.1:8001/v1"
 # GENERATOR_MODEL = "Qwen/Qwen3-4B"
-# Để trống cả mode và effort (mặc định) để dùng cấu hình endpoint.
-# DeepSeek V4 nhận on, off, low, high, xhigh, max hoặc số nguyên 1–100.
-# Qwen3 nhận qwen3_on hoặc qwen3_off và dùng effort trống.
-# GENERATOR_THINKING_MODE = ""
-# DeepSeek V4 khi bật thinking nhận 1–100 hoặc low (25), high (50), xhigh (75), max (100).
-# Để trống effort khi mode là off hoặc default.
-# GENERATOR_REASONING_EFFORT = ""
+# Chọn tham số theo chat template của endpoint. Mặc định dùng cấu hình endpoint.
+# GENERATOR_EXTRA_BODY = { chat_template_kwargs = { enable_thinking = true, force_nonempty_content = true } }
+# Context auto đọc giới hạn của model đang serve. Có thể đặt số token nếu server ẩn thông tin.
+# GENERATOR_CONTEXT_WINDOW = "auto"
+# JUDGE_CONTEXT_WINDOW = "auto"
 # Dùng biến môi trường GENERATOR_API_KEY, JUDGE_API_KEY và EMBEDDING_API_KEY cho các khóa thật.
 # JUDGE_MODEL = "DeepSeek-V4.1-Flash-1017"
 # JUDGE_RESPONSE_FORMAT = "json_schema"  # Hoặc json_object, none.
@@ -44,7 +42,6 @@
 # BATCH_SIZE = 100
 # WORKERS = 100
 # MAX_STEPS = 64
-# CONTEXT_WINDOW = 262144
 # API_TIMEOUT_SECONDS = 600
 # EMBEDDING_BASE_URL = "http://172.29.131.136:8000/v1"
 # EMBEDDING_MODEL = "Nemotron-3-Embed-8B-BF16"
@@ -71,8 +68,6 @@
 # CORPUS_DIR = "/path/to/vietnamese-legal-corpus"
 # GENERATOR_MAX_OUTPUT_TOKENS = 131072
 # GENERATOR_CONCURRENCY = 100
-# Để trống mode và effort khi dùng EXTRA_BODY để điều khiển thinking.
-# GENERATOR_EXTRA_BODY = '{"chat_template_kwargs":{"enable_thinking":true}}'  # JSON của endpoint.
 # GENERATOR_REASONING_FIELD = "omit"
 # SAVE_REASONING_CONTENT = true
 # JUDGE_BASE_URL = "http://172.29.116.48:8000/v1"
@@ -86,7 +81,6 @@
 # WORKERS = 100
 # SEARCH_THREADS = 1
 # MAX_STEPS = 64
-# CONTEXT_WINDOW = 262144
 # VERBOSITY = 0
 # API_TIMEOUT_SECONDS = 600
 # EMBEDDING_BASE_URL = "http://172.29.131.136:8000/v1"
@@ -100,4 +94,4 @@
 [e2e.irac]
 # Override chỉ cho --task irac (hoặc --task e2e --strategy irac).
 # OUTPUT_DIR = "/path/to/outputs/irac"
-# CONTEXT_WINDOW = 400000  # Khi model và endpoint hỗ trợ.
+# GENERATOR_CONTEXT_WINDOW = "auto"

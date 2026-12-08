@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 import shared.legal_harness
 
+from shared.evaluation.context import log_contexts, resolve_contexts
 from shared.evaluation.storage import (
     append_jsonl, atomic_json, atomic_jsonl, canonical_hash, file_hash, implementation_hash, now, prepare_run,
     read_object, recover_jsonl, run_lock, sha256,
@@ -179,6 +180,7 @@ async def run(config: RecallConfig) -> dict:
     skill = system_prompt()
     if config.mode == "full":
         corpus = CorpusSnapshot.inspect(config.corpus_dir)
+        config = await resolve_contexts(config)
         agent = agent_identity(config, corpus, config, TOOLS)
     identity = {
         "task": TASK_NAME, "run_id": config.run_id, "mode": config.mode, "input_sha256": digest,
@@ -202,6 +204,7 @@ async def run(config: RecallConfig) -> dict:
 
         try:
             logger.info("Run id=%s mode=%s selected=%d fingerprint=%s", config.run_id, config.mode, len(categories), fingerprint)
+            log_contexts(config, logger)
             if file_hash(input_path) != digest:
                 raise ValueError("Rule Recall input changed during validation")
             if config.mode == "validate-only":

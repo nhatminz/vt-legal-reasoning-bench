@@ -36,6 +36,10 @@ class RecallConfig(AgentSettings):
     def run_dir(self) -> Path:
         return self.output_dir / self.run_id
 
+    @property
+    def context_window(self) -> int | None:
+        return self.generator.context_window if self.generator else None
+
     @classmethod
     def from_env(cls, env=None) -> RecallConfig:
         env = os.environ if env is None else env
@@ -50,8 +54,7 @@ class RecallConfig(AgentSettings):
         resume = flag(env, "RESUME")
         timeout = seconds(env, "API_TIMEOUT_SECONDS", 600)
         generator = Endpoint.from_env(env, "GENERATOR", TASK_NAME) if mode == "full" else None
-        settings = (cls.settings_from_env(env, max_output_tokens=generator.max_output_tokens, api_timeout=timeout)
-                    if generator is not None else {})
+        settings = cls.settings_from_env(env, api_timeout=timeout) if generator is not None else {}
         return cls(
             benchmark_root=benchmark, project_root=project, input_path=input_path, output_dir=output_dir,
             corpus_dir=corpus, source_path=Path(source).resolve() if source else None, mode=mode, resume=resume,

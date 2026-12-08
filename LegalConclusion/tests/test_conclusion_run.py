@@ -47,6 +47,7 @@ def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
         "BATCH_SIZE": "4", "LIMIT": "6", "GENERATOR_CONCURRENCY": "2", "JUDGE_CONCURRENCY": "3",
         "API_MAX_RETRIES": "2", "RETRY_BACKOFF_SECONDS": "0",
         "GENERATOR_MAX_OUTPUT_TOKENS": "80", "JUDGE_MAX_OUTPUT_TOKENS": "120",
+        "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_CONTEXT_WINDOW": "262144",
         "GENERATOR_THINKING_MODE": "qwen3_on", "JUDGE_REASONING_EFFORT": "25",
         "GENERATOR_API_KEY": "private-generator-key", "JUDGE_API_KEY": "private-judge-key",
     })
@@ -135,7 +136,8 @@ def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
 def test_conclusion_rejudge_rejects_tampered_final_answer(tmp_path):
     path = tmp_path / "input.jsonl"
     atomic_jsonl(path, [case(0)])
-    config = load_config({"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "out"), "RUN_ID": "full"})
+    config = load_config({"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "out"), "RUN_ID": "full",
+                          "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_CONTEXT_WINDOW": "262144"})
     asyncio.run(run(config, generator_transport=httpx.MockTransport(lambda _: completion("Trả tiền.")),
                     judge_transport=httpx.MockTransport(lambda _: completion(labels(2)))))
     generation = config.run_dir / "generations.jsonl"
@@ -145,6 +147,70 @@ def test_conclusion_rejudge_rejects_tampered_final_answer(tmp_path):
     with pytest.raises(ValueError, match="Generation hash mismatch"):
         asyncio.run(run(replace(config, generator=None, mode="judge-only", run_id="again", generation_path=generation),
                         judge_transport=httpx.MockTransport(lambda _: pytest.fail("Source validation must precede API"))))
+
+
+def test_conclusion_overlaps_batches_and_uses_independent_server_contexts(tmp_path):
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [case(0), case(1)])
+    config = load_config({
+        "INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "out"), "RUN_ID": "overlap", "BATCH_SIZE": "1",
+        "GENERATOR_MODEL": "gen", "JUDGE_MODEL": "judge", "API_MAX_RETRIES": "0",
+        "GENERATOR_MAX_OUTPUT_TOKENS": "131072", "JUDGE_MAX_OUTPUT_TOKENS": "131072",
+    })
+
+    async def execute():
+        judging_first = asyncio.Event()
+        generating_second = asyncio.Event()
+        metadata = []
+        judge_bodies = []
+
+        def model_card(request, name, limit):
+            assert request.url.path == "/v1/models"
+            metadata.append(name)
+            return httpx.Response(200, json={"data": [
+                {"id": "other-model", "max_model_len": 4096}, {"id": name, "max_model_len": limit},
+            ]})
+
+        async def generator(request):
+            if request.method == "GET":
+                return model_card(request, "gen", 1_048_576)
+            body = json.loads(request.content)
+            assert body["max_tokens"] == 131072
+            if "Vụ việc 1." in body["messages"][-1]["content"]:
+                await asyncio.wait_for(judging_first.wait(), timeout=3)
+                generating_second.set()
+            response = completion("Bên vay phải trả tiền.").json()
+            return httpx.Response(200, json={**response, "usage": {"prompt_tokens": 600000, "completion_tokens": 2,
+                                                                  "total_tokens": 600002}})
+
+        async def judge(request):
+            if request.method == "GET":
+                return model_card(request, "judge", 262144)
+            body = json.loads(request.content)
+            judge_bodies.append(body)
+            facts = json.loads(body["messages"][-1]["content"])["input"]["facts_clean"]
+            name = "doc-0" if facts == "Vụ việc 0." else "doc-1"
+            saved, _ = read_hashed_jsonl(config.run_dir / "generations.jsonl")
+            assert any(row["doc_name"] == name for row in saved)
+            if name == "doc-0" and body["max_tokens"] == 131072:
+                judging_first.set()
+                await asyncio.wait_for(generating_second.wait(), timeout=3)
+                return httpx.Response(400, json={"error": {"message": "This model's maximum context length is "
+                                                                      "262144 tokens and your request has "
+                                                                      "240000 input tokens."}})
+            return completion(labels(2))
+
+        result = await run(config, generator_transport=httpx.MockTransport(generator),
+                           judge_transport=httpx.MockTransport(judge))
+        assert sorted(metadata) == ["gen", "judge"]
+        assert judge_bodies[1] == {**judge_bodies[0], "max_tokens": 22144}
+        return result
+
+    result = asyncio.run(execute())
+    assert result["score_complete"] and result["conclusion_score"] == 1
+    identity = json.loads((config.run_dir / "config.json").read_bytes())["identity"]
+    assert identity["generator"]["context_window"] == 1_048_576
+    assert identity["judge"]["context_window"] == 262144
 
 
 def test_validate_only_rejects_incomplete_utf8_beyond_limit(tmp_path):

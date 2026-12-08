@@ -60,6 +60,7 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
     client_options = {
         "base_url": endpoint.base_url, "model": endpoint.model, "api_key": endpoint.api_key,
         "timeout": run.api_timeout, "max_tokens": endpoint.max_output_tokens, "extra_body": endpoint.parameters,
+        "context_window": endpoint.context_window,
         "max_retries": run.api_max_retries, "backoff": run.retry_backoff, "reasoning_field": config.reasoning_field,
         "redaction_keys": (config.embedding_key, *redaction_keys),
     }

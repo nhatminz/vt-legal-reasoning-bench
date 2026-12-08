@@ -40,10 +40,6 @@ def dispatch_calls(session, calls, step, keys, trace, messages) -> None:
                          "content": json.dumps(observation, ensure_ascii=False, allow_nan=False)})
 
 
-def response_token_count(usage: dict) -> int:
-    return max(usage.get("total_tokens", 0), usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0))
-
-
 def session_metrics(trace, calls, llm_steps: int, started: float) -> dict:
     return {
         **tool_metrics(trace), "llm_steps": llm_steps,

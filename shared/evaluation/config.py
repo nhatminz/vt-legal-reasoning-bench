@@ -29,7 +29,7 @@ THINKING_FIELDS = {"thinking", "enable_thinking", "reasoning_effort"}
 REQUEST_FIELDS = {
     "base_url", "model", "messages", "tools", "tool_choice", "functions", "function_call", "max_tokens",
     "max_completion_tokens", "max_output_tokens", "stream", "stream_options", "response_format",
-    "n", "best_of", "truncate_prompt_tokens", "truncation", "extra_body",
+    "n", "best_of", "truncate_prompt_tokens", "truncation", "extra_body", "context_window",
 }
 CREDENTIAL_FIELDS = {"api_key", "authorization", "headers", "password", "secret", "access_token"}
 
@@ -43,6 +43,14 @@ def integer(env, key: str, default: int, *, minimum: int = 1, maximum: int | Non
         pass
     bounds = f"{minimum}..{maximum}" if maximum is not None else f">= {minimum}"
     raise ValueError(f"{key} must be an integer {bounds}")
+
+
+def configured_context_window(env, role: str) -> int | None:
+    key = f"{role}_CONTEXT_WINDOW"
+    if role == "GENERATOR" and not env.get(key):
+        key = "CONTEXT_WINDOW"  # Legacy generator setting.
+    value = (env.get(key) or "auto").strip().lower()
+    return None if value == "auto" else integer(env, key, 2, minimum=2)
 
 
 def seconds(env, key: str, default: float, *, zero_allowed: bool = False) -> float:
@@ -156,17 +164,20 @@ def _contains_credentials(value, secrets: tuple[str, ...]) -> bool:
     return isinstance(value, str) and any(secret in value for secret in secrets)
 
 
-def _extra_parameters(env, role: str, model: str, thinking: dict) -> dict:
+def _extra_body(env, role: str) -> dict:
     variable = f"{role}_EXTRA_BODY"
     text = env.get(variable, "").strip()
     if not text:
-        return thinking
+        return {}
     try:
         value = strict_json(text)
     except (ValueError, RecursionError):
         raise ValueError(f"{variable} must be a valid JSON object") from None
     if not isinstance(value, dict):
         raise ValueError(f"{variable} must be a JSON object")
+    # The OpenAI SDK merges extra_body into the HTTP request.
+    if set(value) == {"extra_body"} and isinstance(value["extra_body"], dict):
+        value = value["extra_body"]
     reserved = REQUEST_FIELDS - {"response_format"} if role == "JUDGE" else REQUEST_FIELDS
     if conflicts := reserved.intersection(value):
         raise ValueError(f"{variable} cannot override request fields: {', '.join(sorted(conflicts))}")
@@ -174,11 +185,24 @@ def _extra_parameters(env, role: str, model: str, thinking: dict) -> dict:
                     if (key := env.get(f"{setting}_API_KEY")) and key not in {"EMPTY", "dummy"})
     if _contains_credentials(value, secrets):
         raise ValueError(f"{variable} must not contain API credentials")
-    template = value.get("chat_template_kwargs", {})
-    if not isinstance(template, dict):
+    if not isinstance(value.get("chat_template_kwargs", {}), dict):
         raise ValueError(f"{variable} chat_template_kwargs must be an object")
+    return value
+
+
+def generator_parameters(env, model: str) -> dict:
+    if "GENERATOR_EXTRA_BODY" in env:
+        return _extra_body(env, "GENERATOR")
+    return thinking_parameters(env, "GENERATOR", model)
+
+
+def _judge_parameters(env, model: str) -> dict:
+    variable = "JUDGE_EXTRA_BODY"
+    value = _extra_body(env, "JUDGE")
+    template = value.get("chat_template_kwargs", {})
+    thinking = thinking_parameters(env, "JUDGE", model)
     if thinking and (THINKING_FIELDS.intersection(template) or THINKING_FIELDS.intersection(value)):
-        raise ValueError(f"{variable} conflicts with explicit {role} thinking settings")
+        raise ValueError(f"{variable} conflicts with explicit JUDGE thinking settings")
     for key in ("thinking", "enable_thinking"):
         if key in template and type(template[key]) is not bool:
             raise ValueError(f"{variable} chat_template_kwargs.{key} must be a JSON boolean")
@@ -204,6 +228,7 @@ class Endpoint:
     concurrency: int
     parameters: dict
     response_format: str | None
+    context_window: int | None = None
 
     @classmethod
     def from_env(cls, env, role: str, task: str) -> Endpoint:
@@ -213,7 +238,7 @@ class Endpoint:
         model = env.get(f"{role}_MODEL", JUDGE_MODEL if judge else GENERATOR_MODEL).strip()
         if not model:
             raise ValueError(f"{role}_MODEL cannot be blank")
-        parameters = _extra_parameters(env, role, model, thinking_parameters(env, role, model))
+        parameters = _judge_parameters(env, model) if judge else generator_parameters(env, model)
         response_format = None
         if judge:
             template = parameters.get("chat_template_kwargs", {})
@@ -243,11 +268,11 @@ class Endpoint:
         concurrency_default = DEFAULT_AGENT_CONCURRENCY if task in LEGAL_AGENT_TASKS else DEFAULT_CONCURRENCY
         return cls(url, model, api_key(env, role), integer(env, token_key, token_default),
                    integer(env, f"{role}_CONCURRENCY", concurrency_default),
-                   parameters, response_format)
+                   parameters, response_format, configured_context_window(env, role))
 
     def request_settings(self) -> dict:
         return {"base_url": self.base_url, "model": self.model, "max_output_tokens": self.max_output_tokens,
-                "response_format": self.response_format, **self.parameters}
+                "response_format": self.response_format, "context_window": self.context_window, **self.parameters}
 
 
 @dataclass(frozen=True)

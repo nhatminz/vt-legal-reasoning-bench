@@ -59,6 +59,17 @@ def serve(respond):
     errors = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path != "/v1/models":
+                self.send_error(404)
+                return
+            data = b'{"data":[{"id":"mock","max_model_len":1048576}]}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_POST(self):
             try:
                 status, body = respond(self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
@@ -165,6 +176,8 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
             "GENERATOR_CONCURRENCY": "2", "BATCH_SIZE": "4", "MAX_STEPS": "3", "API_MAX_RETRIES": "0",
         })
         stats = asyncio.run(pipeline.run(config))
+        snapshot = json.loads((config.run_dir / "config.json").read_bytes())
+        assert snapshot["identity"]["generator"]["context_window"] == 1_048_576
         assert worker_counts == [2] and len(embeddings) == 1 and len(requests) == 6
         assert stats["statuses"] == {"submitted": 2, "llm_error": 1, "no_tool_calls": 1}
         assert stats["macro_f1"] == pytest.approx(1 / 3)

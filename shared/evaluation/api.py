@@ -14,6 +14,7 @@ from uuid import uuid4
 import httpx
 
 from .config import Endpoint, JudgeRunConfig
+from .context import context_overflow_message, output_token_budget, retry_output_budget
 from .storage import strict_json
 
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "cached_tokens")
@@ -152,7 +153,8 @@ class EvaluationClient:
 
     def _body(self, messages: list[dict], schema: dict | None, schema_name: str | None) -> dict:
         body = {
-            "model": self.endpoint.model, "stream": False, "max_tokens": self.endpoint.max_output_tokens,
+            "model": self.endpoint.model, "stream": False,
+            "max_tokens": output_token_budget(self.endpoint.max_output_tokens, self.endpoint.context_window),
             **self.endpoint.parameters, "messages": messages,
         }
         if schema is not None and self.endpoint.response_format == "json_schema":
@@ -164,9 +166,12 @@ class EvaluationClient:
         return body
 
     async def _post(self, sample_id: str, body: dict, calls: list[dict]) -> tuple[str | None, dict]:
-        for attempt in range(self.config.api_max_retries + 1):
+        attempt, transient_retries = 0, 0
+        adjusted = False
+        while True:
+            attempt += 1
             request_id = uuid4().hex
-            call = {"request_id": request_id, "stage": self.stage, "attempt": attempt + 1,
+            call = {"request_id": request_id, "stage": self.stage, "attempt": attempt,
                     "max_tokens": body["max_tokens"]}
             calls.append(call)
             start = time.monotonic()
@@ -175,7 +180,7 @@ class EvaluationClient:
             if self.endpoint.api_key:
                 headers["Authorization"] = f"Bearer {self.endpoint.api_key}"
             self.logger.info("API call stage=%s id=%r request=%s attempt=%d",
-                             self.stage, sample_id, request_id, attempt + 1)
+                             self.stage, sample_id, request_id, attempt)
             try:
                 response = await self.http.post(self.endpoint.base_url + "/chat/completions", json=body,
                                                 headers=headers)
@@ -195,6 +200,9 @@ class EvaluationClient:
                         if content is not None:
                             content.encode("utf-8")
                         call.update(finish_reason=finish, usage=response_usage(envelope))
+                        if overflow := context_overflow_message(call["usage"], self.endpoint.context_window):
+                            call.update(error_type="context_overflow", error=overflow)
+                            raise RequestFailure("context_overflow", overflow, calls)
                         for field in ("id", "model"):
                             if isinstance(envelope.get(field), str):
                                 call[f"response_{field}"] = redact(envelope[field], self.keys)
@@ -219,12 +227,19 @@ class EvaluationClient:
             call.update(error_type=kind, error=message)
             self.logger.warning("API failure stage=%s id=%r request=%s type=%s error=%s",
                                 self.stage, sample_id, request_id, kind, message)
-            if not retryable or attempt == self.config.api_max_retries:
+            if not adjusted and kind == "context_overflow" and call.get("status_code") in {400, 413, 422}:
+                budget = retry_output_budget(message, body["max_tokens"], self.endpoint.context_window)
+                if budget is not None:
+                    call["retry_max_tokens"] = budget
+                    body = {**body, "max_tokens": budget}
+                    adjusted = True
+                    continue
+            if not retryable or transient_retries == self.config.api_max_retries:
                 raise RequestFailure(kind, message, calls)
-            delay = retry_delay(self.config.retry_backoff, attempt, retry_after)
+            delay = retry_delay(self.config.retry_backoff, transient_retries, retry_after)
             call["retry_delay_seconds"] = delay
+            transient_retries += 1
             await asyncio.sleep(delay)
-        raise AssertionError("Unreachable retry state")
 
     async def request(self, sample_id: str, make_messages, *, schema: dict | None = None,
                       schema_name: str | None = None, parse=None):

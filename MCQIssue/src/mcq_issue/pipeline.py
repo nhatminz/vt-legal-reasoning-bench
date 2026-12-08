@@ -4,6 +4,8 @@ import asyncio
 from contextlib import suppress
 
 import httpx
+
+from shared.evaluation.context import log_contexts, resolve_contexts
 from tqdm import tqdm
 
 from .api import ChatClient, TechnicalFailure, system_prompt
@@ -107,6 +109,7 @@ async def run(config: Config, *, transport: httpx.AsyncBaseTransport | None = No
     selected_ids = (source.selected_ids if source is not None else list(dataset))[:config.limit]
     selected = {sample_id: dataset[sample_id] for sample_id in selected_ids}
     prompt = system_prompt()
+    config = await resolve_contexts(config, generator_transport=transport)
     snapshot = make_snapshot(config, digest, len(dataset), selected_ids, prompt, source)
 
     prepare_run(config)
@@ -115,6 +118,7 @@ async def run(config: Config, *, transport: httpx.AsyncBaseTransport | None = No
                     config.run_id, config.mode, len(dataset), len(selected), config.resume, snapshot["run_fingerprint"])
         logger.info("Runtime settings %s", config.runtime_settings())
         logger.info("Model request settings %s", snapshot["identity"]["model_request"])
+        log_contexts(config, logger)
         journal = RunJournal(config, selected, snapshot, logger)
         if config.mode == "validate-only":
             logger.info("Dataset validated sha256=%s", digest)

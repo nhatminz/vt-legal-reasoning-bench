@@ -9,7 +9,6 @@ from shared.evaluation.config import api_base_url, api_key, flag, integer, secon
 DEFAULT_WORKERS = 100
 MAX_WORKERS = 100
 DEFAULT_MAX_STEPS = 64
-DEFAULT_CONTEXT_WINDOW = 256 * 1024
 DEFAULT_EMBEDDING_URL = "http://172.29.131.136:8000/v1"
 DEFAULT_EMBEDDING_MODEL = "Nemotron-3-Embed-8B-BF16"
 DEFAULT_EMBEDDING_INDEX_MODEL = "nvidia/Nemotron-3-Embed-8B-BF16"
@@ -25,16 +24,12 @@ class AgentSettings:
     workers: int = DEFAULT_WORKERS
     search_threads: int = 1
     max_steps: int = DEFAULT_MAX_STEPS
-    context_window: int = DEFAULT_CONTEXT_WINDOW
     reasoning_field: str = "omit"
     save_reasoning: bool = True
     verbosity: int = 0
 
     @staticmethod
-    def settings_from_env(env, *, max_output_tokens: int, api_timeout: float) -> dict:
-        context_window = integer(env, "CONTEXT_WINDOW", DEFAULT_CONTEXT_WINDOW, minimum=4096)
-        if max_output_tokens >= context_window:
-            raise ValueError("GENERATOR_MAX_OUTPUT_TOKENS must be smaller than CONTEXT_WINDOW")
+    def settings_from_env(env, *, api_timeout: float) -> dict:
         replay_field = env.get("GENERATOR_REASONING_FIELD", "omit")
         if replay_field not in {"omit", "reasoning_content", "reasoning"}:
             raise ValueError("GENERATOR_REASONING_FIELD must be omit, reasoning_content or reasoning")
@@ -47,7 +42,7 @@ class AgentSettings:
             embedding_timeout=seconds(env, "EMBEDDING_TIMEOUT_SECONDS", api_timeout),
             workers=integer(env, "WORKERS", DEFAULT_WORKERS, maximum=MAX_WORKERS),
             search_threads=integer(env, "SEARCH_THREADS", 1, maximum=8),
-            max_steps=integer(env, "MAX_STEPS", DEFAULT_MAX_STEPS), context_window=context_window,
+            max_steps=integer(env, "MAX_STEPS", DEFAULT_MAX_STEPS),
             reasoning_field=replay_field, save_reasoning=flag(env, "SAVE_REASONING_CONTENT", "1"),
             verbosity=integer(env, "VERBOSITY", 0, minimum=0, maximum=1),
         )

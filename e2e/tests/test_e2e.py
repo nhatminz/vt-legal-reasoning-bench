@@ -82,10 +82,16 @@ def call(call_id, action, arguments):
 
 
 @contextmanager
-def mock_server(respond):
+def mock_server(respond, *, models=None):
     errors = []
 
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/v1/models" and models is not None:
+                self.reply(200, {"data": [{"id": name, "max_model_len": limit} for name, limit in models.items()]})
+            else:
+                self.send_error(404)
+
         def do_POST(self):
             try:
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -93,6 +99,9 @@ def mock_server(respond):
             except Exception as exc:
                 errors.append(exc)
                 status, payload = 500, {"error": "mock assertion failed"}
+            self.reply(status, payload)
+
+        def reply(self, status, payload):
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -182,6 +191,9 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         return 200, completion(FINAL)
 
     def judge(request):
+        if request.method == "GET":
+            assert request.url.path == "/v1/models"
+            return httpx.Response(200, json={"data": [{"id": "DeepSeek-V4.1-Flash-1017", "max_model_len": 262144}]})
         body = json.loads(request.content)
         judge_bodies.append(body)
         assert body["max_tokens"] == 131072
@@ -202,7 +214,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         }]}
         return httpx.Response(200, json=completion(json.dumps(value, ensure_ascii=False)))
 
-    with mock_server(respond) as url:
+    with mock_server(respond, models={"Qwen/Qwen3-4B": 1_048_576}) as url:
         env.update(GENERATOR_BASE_URL=url, EMBEDDING_BASE_URL=url)
         config = E2EConfig.from_env(env)
         summary = asyncio.run(pipeline.run(config, judge_transport=httpx.MockTransport(judge)))
@@ -214,6 +226,8 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         irac_snapshot = json.loads((irac.run_dir / "config.json").read_text())["identity"]
         changed = {key for key in free_snapshot if free_snapshot[key] != irac_snapshot[key]}
         assert changed == {"run_id", "e2e_strategy", "prompt_sha256"}
+        assert free_snapshot["agent_resources"]["context_window"] == 1_048_576
+        assert free_snapshot["judge"]["context_window"] == 262144
         assert free_snapshot["prompt_sha256"]["judge"] == irac_snapshot["prompt_sha256"]["judge"]
         assert free_snapshot["selected_ids"] == [row["doc_name"] for row in records]
         assert all(view["e2e_score"] == view["conclusion_score"] == 1 for view in (summary, irac_summary))
@@ -354,6 +368,25 @@ def test_strategy_prompt_and_judge_protocol_are_shared():
         assert "facts_clean" in system and "submit_rules" not in system
     assert judge_protocol(e2e=True).parse is judge_protocol().parse
     assert judge_protocol(e2e=True).schema is judge_protocol().schema
+
+
+def test_native_chat_refits_output_to_context_and_keeps_tool_payload():
+    requests = []
+
+    def respond(_, body):
+        requests.append(body)
+        if len(requests) == 1:
+            return 400, {"error": {"message": "'max_tokens' is too large: 131072. "
+                                              "This model's maximum context length is 262144 tokens "
+                                              "and your request has 260000 input tokens."}}
+        return 200, completion(FINAL)
+
+    with mock_server(respond) as url:
+        agent = ChatClient(url, "fixture-model", max_retries=0, max_tokens=131072, context_window=262144)
+        result, calls = agent.complete([{"role": "user", "content": "Tình tiết cần giải quyết."}], tools=CONCLUSION_TOOLS)
+    assert result["content"] == FINAL
+    assert requests[1] == {**requests[0], "max_tokens": 2144}
+    assert calls[0]["retry_max_tokens"] == calls[1]["max_tokens"] == 2144
 
 
 def test_dataset_schema_is_shared_and_e2e_rejects_rendered_input(tmp_path):

@@ -10,9 +10,11 @@ export OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_ROOT}/outputs}"
 export GENERATOR_BASE_URL="${GENERATOR_BASE_URL:-http://127.0.0.1:8001/v1}"
 export GENERATOR_MODEL="${GENERATOR_MODEL:-Qwen/Qwen3-4B}"
 export GENERATOR_API_KEY="${GENERATOR_API_KEY:-EMPTY}"
-export GENERATOR_THINKING_MODE="${GENERATOR_THINKING_MODE:-}"
-export GENERATOR_REASONING_EFFORT="${GENERATOR_REASONING_EFFORT:-}"
+# Để trống để dùng mặc định của endpoint. Điền JSON theo template của model đang serve.
+# Ví dụ GENERATOR_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":true,"force_nonempty_content":true}}'
+export GENERATOR_EXTRA_BODY="${GENERATOR_EXTRA_BODY:-}"
 export GENERATOR_MAX_OUTPUT_TOKENS="${GENERATOR_MAX_OUTPUT_TOKENS:-65536}"
+export GENERATOR_CONTEXT_WINDOW="${GENERATOR_CONTEXT_WINDOW:-${CONTEXT_WINDOW:-auto}}"
 export SAVE_REASONING_CONTENT="${SAVE_REASONING_CONTENT:-0}"
 
 export LIMIT="${LIMIT:-all}"

@@ -7,8 +7,8 @@ from typing import Mapping
 
 from shared.evaluation.config import (
     DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, DEFAULT_MAX_OUTPUT_TOKENS,
-    GENERATOR_MODEL, GENERATOR_URL, api_base_url, api_key, flag, integer, run_identifier,
-    seconds, task_paths, thinking_parameters,
+    GENERATOR_MODEL, GENERATOR_URL, api_base_url, api_key, configured_context_window, flag,
+    generator_parameters, integer, run_identifier, seconds, task_paths,
 )
 
 
@@ -18,7 +18,8 @@ class Endpoint:
     model: str
     api_key: str = field(repr=False)
     max_output_tokens: int
-    thinking: dict
+    parameters: dict
+    context_window: int | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Endpoint:
@@ -28,12 +29,12 @@ class Endpoint:
             raise ValueError("GENERATOR_MODEL cannot be blank")
         return cls(url, model, api_key(env, "GENERATOR"),
                    integer(env, "GENERATOR_MAX_OUTPUT_TOKENS", DEFAULT_MAX_OUTPUT_TOKENS),
-                   thinking_parameters(env, "GENERATOR", model))
+                   generator_parameters(env, model), configured_context_window(env, "GENERATOR"))
 
     def request_settings(self) -> dict:
         return {
             "base_url": self.base_url, "model": self.model, "stream": False,
-            "max_tokens": self.max_output_tokens, **self.thinking,
+            "max_tokens": self.max_output_tokens, "context_window": self.context_window, **self.parameters,
         }
 
 

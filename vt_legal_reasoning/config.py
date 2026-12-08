@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from collections.abc import Mapping
 from pathlib import Path
@@ -30,6 +31,7 @@ SETTINGS = frozenset({
     "GENERATOR_BASE_URL", "GENERATOR_MODEL", "GENERATOR_API_KEY", "GENERATOR_THINKING_MODE",
     "GENERATOR_REASONING_EFFORT", "GENERATOR_MAX_OUTPUT_TOKENS", "GENERATOR_CONCURRENCY",
     "GENERATOR_EXTRA_BODY", "GENERATOR_REASONING_FIELD", "SAVE_REASONING_CONTENT",
+    "GENERATOR_CONTEXT_WINDOW", "JUDGE_CONTEXT_WINDOW",
     "JUDGE_BASE_URL", "JUDGE_MODEL", "JUDGE_API_KEY", "JUDGE_THINKING_MODE", "JUDGE_REASONING_EFFORT",
     "JUDGE_MAX_OUTPUT_TOKENS", "JUDGE_CONCURRENCY", "JUDGE_EXTRA_BODY", "JUDGE_RESPONSE_FORMAT", "JUDGE_JSON_RETRIES",
     "EMBEDDING_BASE_URL", "EMBEDDING_MODEL", "EMBEDDING_INDEX_MODEL", "EMBEDDING_API_KEY", "EMBEDDING_TIMEOUT_SECONDS",
@@ -61,6 +63,11 @@ def _read_section(values: object, section: str) -> dict[str, str]:
             settings[key] = "1" if value else "0"
         elif isinstance(value, (str, int, float)):
             settings[key] = str(value)
+        elif key in {"GENERATOR_EXTRA_BODY", "JUDGE_EXTRA_BODY"} and isinstance(value, dict):
+            try:
+                settings[key] = json.dumps(value, ensure_ascii=False, allow_nan=False)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} must contain JSON-compatible values") from None
         else:
             raise ValueError(f"{name} must be a string, number or boolean")
     return settings

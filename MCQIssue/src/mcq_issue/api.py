@@ -15,6 +15,7 @@ import httpx
 
 from .config import Config
 from .parsing import NON_ANSWER_FINISH_REASONS, TRUNCATED_FINISH_REASONS
+from shared.evaluation.context import context_overflow_message, output_token_budget, retry_output_budget
 from shared.evaluation.storage import strict_json
 
 _CONTEXT_ERROR = re.compile(
@@ -159,20 +160,24 @@ class ChatClient:
     async def request(self, sample_id: str, user_payload: str) -> dict:
         settings = self.endpoint.request_settings()
         url = settings.pop("base_url") + "/chat/completions"
+        window = settings.pop("context_window")
+        settings["max_tokens"] = output_token_budget(settings["max_tokens"], window)
         body = {**settings, "messages": [
             {"role": "system", "content": self.prompt}, {"role": "user", "content": user_payload},
         ]}
         attempts = []
         started = time.monotonic()
-        for index in range(self.config.api_max_retries + 1):
+        transient_retries = 0
+        adjusted = False
+        while True:
             request_id = uuid4().hex
             headers = {"X-Request-ID": request_id}
             if self.endpoint.api_key:
                 headers["Authorization"] = f"Bearer {self.endpoint.api_key}"
-            attempt = {"attempt": index + 1, "request_id": request_id}
+            attempt = {"attempt": len(attempts) + 1, "request_id": request_id, "max_tokens": body["max_tokens"]}
             attempts.append(attempt)
             attempt_started = time.monotonic()
-            self.logger.info("Request sample=%r request_id=%s attempt=%d", sample_id, request_id, index + 1)
+            self.logger.info("Request sample=%r request_id=%s attempt=%d", sample_id, request_id, attempt["attempt"])
             try:
                 response = await self.http.post(url, json=body, headers=headers)
                 attempt["status_code"] = response.status_code
@@ -185,9 +190,12 @@ class ChatClient:
                     except InvalidCompletion as exc:
                         attempt.update(error_type="malformed_envelope", error=str(exc))
                         raise TechnicalFailure("malformed_envelope", str(exc), attempts, exc.raw_final) from None
+                    if overflow := context_overflow_message(attempt["usage"], window):
+                        attempt.update(error_type="context_overflow", error=overflow)
+                        raise TechnicalFailure("context_overflow", overflow, attempts)
                     return {
                         **result, "request_id": request_id, "server_request_id": attempt["server_request_id"],
-                        "retry_count": index, "attempts": attempts, "latency_seconds": time.monotonic() - started,
+                        "retry_count": len(attempts) - 1, "attempts": attempts, "latency_seconds": time.monotonic() - started,
                     }
 
                 status = response.status_code
@@ -211,11 +219,18 @@ class ChatClient:
                 attempt["latency_seconds"] = time.monotonic() - attempt_started
 
             attempt.update(error_type=kind, error=detail)
-            if not retryable or index == self.config.api_max_retries:
+            if not adjusted and kind == "context_overflow" and attempt.get("status_code") in {400, 413, 422}:
+                budget = retry_output_budget(detail, body["max_tokens"], window)
+                if budget is not None:
+                    attempt["retry_max_tokens"] = budget
+                    body["max_tokens"] = budget
+                    adjusted = True
+                    continue
+            if not retryable or transient_retries == self.config.api_max_retries:
                 raise TechnicalFailure(kind, detail, attempts)
-            delay = max(retry_after, min(60.0, self.config.retry_backoff * 2 ** min(index, 30)))
+            delay = max(retry_after, min(60.0, self.config.retry_backoff * 2 ** min(transient_retries, 30)))
             delay += random.uniform(0, min(delay / 4, 1.0))
             attempt["retry_delay_seconds"] = delay
+            transient_retries += 1
             self.logger.warning("Retry sample=%r request_id=%s type=%s delay=%.2fs", sample_id, request_id, kind, delay)
             await asyncio.sleep(delay)
-        raise AssertionError("unreachable API retry state")
