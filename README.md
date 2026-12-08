@@ -95,7 +95,7 @@ Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa c
 - Với Judge của E2E, runner mặc định bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng mặc định endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác. DeepSeek V4 trên vLLM hỗ trợ `on`, `off`, `low`, `high`, `xhigh`, `max` và effort từ 1–100. Qwen3 hỗ trợ `qwen3_on` và `qwen3_off` với effort trống. Khi dùng `JUDGE_EXTRA_BODY` để điều khiển thinking, để trống hai biến thinking của Judge.
 - `GENERATOR_MAX_OUTPUT_TOKENS` của E2E và Rule Recall và `JUDGE_MAX_OUTPUT_TOKENS` của E2E mặc định là 131072 token (128k) mỗi request. Các task còn lại dùng mặc định 65536 token.
 - `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra kết quả với schema cục bộ và có `JUDGE_JSON_RETRIES` lần sửa JSON, sau lời gọi đầu tiên.
-- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. Với Rule Recall và E2E, `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `WORKERS` mặc định là 100. Generation chạy tối đa theo giới hạn nhỏ nhất trong ba biến đó. E2E mặc định `JUDGE_CONCURRENCY=100`. Các task còn lại dùng batch và concurrency mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
+- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. Với Rule Recall và E2E, `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `WORKERS` mặc định là 100. Để chạy trên 100 mẫu đồng thời, tăng cả ba biến. Generation lấy giới hạn nhỏ nhất trong ba biến và số mẫu còn lại. E2E mặc định `JUDGE_CONCURRENCY=100`. Các task còn lại dùng batch và concurrency mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
 
 ### Context theo endpoint
 

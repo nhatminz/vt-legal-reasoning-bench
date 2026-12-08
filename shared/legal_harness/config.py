@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from shared.evaluation.config import api_base_url, api_key, flag, integer, seconds
 
 DEFAULT_WORKERS = 100
-MAX_WORKERS = 100
 DEFAULT_MAX_STEPS = 64
 DEFAULT_EMBEDDING_URL = "http://172.29.131.136:8000/v1"
 DEFAULT_EMBEDDING_MODEL = "Nemotron-3-Embed-8B-BF16"
@@ -40,7 +39,7 @@ class AgentSettings:
             embedding_index_model=env.get("EMBEDDING_INDEX_MODEL", "").strip(),
             embedding_key=api_key(env, "EMBEDDING"),
             embedding_timeout=seconds(env, "EMBEDDING_TIMEOUT_SECONDS", api_timeout),
-            workers=integer(env, "WORKERS", DEFAULT_WORKERS, maximum=MAX_WORKERS),
+            workers=integer(env, "WORKERS", DEFAULT_WORKERS),
             search_threads=integer(env, "SEARCH_THREADS", 1, maximum=8),
             max_steps=integer(env, "MAX_STEPS", DEFAULT_MAX_STEPS),
             reasoning_field=replay_field, save_reasoning=flag(env, "SAVE_REASONING_CONTENT", "1"),

@@ -172,7 +172,7 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
         config = RecallConfig.from_env({
             "INPUT_JSONL": str(input_path), "CORPUS_DIR": str(corpus), "OUTPUT_DIR": str(tmp_path / "runs"),
             "RUN_ID": "full", "GENERATOR_BASE_URL": endpoint, "EMBEDDING_BASE_URL": endpoint, "GENERATOR_MODEL": "mock",
-            "EMBEDDING_MODEL": "served-embedder", "EMBEDDING_INDEX_MODEL": "mock-model", "WORKERS": "3",
+            "EMBEDDING_MODEL": "served-embedder", "EMBEDDING_INDEX_MODEL": "mock-model", "WORKERS": "128",
             "GENERATOR_CONCURRENCY": "2", "BATCH_SIZE": "4", "MAX_STEPS": "3", "API_MAX_RETRIES": "0",
         })
         stats = asyncio.run(pipeline.run(config))

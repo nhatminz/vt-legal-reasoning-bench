@@ -218,13 +218,18 @@ def test_e2e_judge_thinking_default_and_overrides(env, expected):
 
 
 @pytest.mark.parametrize(("key", "value"), [
-    ("E2E_STRATEGY", "wrong"), ("WORKERS", "101"), ("SEARCH_THREADS", "9"),
+    ("E2E_STRATEGY", "wrong"), ("WORKERS", "0"), ("SEARCH_THREADS", "9"),
     ("CONTEXT_WINDOW", "1"), ("GENERATOR_CONTEXT_WINDOW", "guess"), ("JUDGE_CONTEXT_WINDOW", "-1"),
     ("VERBOSITY", "2"), ("GENERATOR_REASONING_FIELD", "guess"),
 ])
 def test_e2e_execution_config(key, value):
     with pytest.raises(ValueError, match=key):
         E2EConfig.from_env({key: value})
+
+
+@pytest.mark.parametrize("config_type", [E2EConfig, RecallConfig])
+def test_agent_worker_count_can_exceed_default(config_type):
+    assert config_type.from_env({"WORKERS": "128"}).workers == 128
 
 
 @pytest.mark.parametrize("config_type", [E2EConfig, RecallConfig])
