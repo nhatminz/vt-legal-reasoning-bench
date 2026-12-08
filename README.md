@@ -1,6 +1,6 @@
 # VT Legal Reasoning Benchmark
 
-Repository evaluation cho năm tác vụ đoán định tư pháp Việt Nam.
+Thư viện đánh giá năm tác vụ đoán định tư pháp Việt Nam, chạy qua lệnh `vt-legal-reasoning`.
 
 | Lệnh điều phối | Task | Đầu vào của model | Metric |
 | --- | --- | --- | --- |
@@ -12,17 +12,50 @@ Repository evaluation cho năm tác vụ đoán định tư pháp Việt Nam.
 
 ## Bố cục và cài đặt
 
-Mỗi task có `src/`, `scripts/` và `tests/`. `shared/evaluation/` chứa cấu hình, API, retry và lưu checkpoint. Rule Recall và E2E dùng chung native tool calling, workspace, client embedding và tiến trình FAISS trong `shared/legal_harness/`. Rule Conclusion và E2E dùng chung schema, kiểm tra criterion và hàm tính CMDRS.
+Mỗi task có `src/`, `scripts/` và `tests/`. `shared/evaluation/` chứa cấu hình, API, retry và lưu checkpoint. Rule Recall và E2E dùng chung native tool calling, workspace, client embedding và tiến trình FAISS trong `shared/legal_harness/`. Rule Conclusion và E2E dùng chung schema, kiểm tra criterion và hàm tính CMDRS. CLI cài bằng pip gọi các runner này qua entry point hiện có.
 
-Cài một môi trường Python 3.10 trở lên trên Linux. Ví dụ dùng Python 3.12.
+Từ thư mục gốc của checkout, dùng Python 3.10 trở lên trên Linux. Có thể dùng lại môi trường đã có hoặc tạo `.venv` để cách ly dependency.
 
 ```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e '.[test]'
-.venv/bin/python -m pytest
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+vt-legal-reasoning --help
 ```
 
-Scripts xác định `CODE_ROOT` từ vị trí của chính script và nạp package trực tiếp từ checkout. Chúng chọn Python theo thứ tự `PYTHON_BIN`, `VIRTUAL_ENV/bin/python`, `CODE_ROOT/.venv/bin/python` rồi `python3` trên `PATH`. Python được chọn cần có các dependency trong `pyproject.toml`. Có thể gọi bất kỳ script nào bằng đường dẫn tuyệt đối từ một working directory khác.
+Có thể cài trực tiếp bằng `python -m pip install /path/to/vt_legal_reasoning_bench-0.2.0-py3-none-any.whl`. Bản cài chứa code, prompt, schema và config mẫu. Dataset và corpus đọc từ thư mục runtime của bạn. Dùng `pip install -e '.[test]'` và `python -m pytest` khi phát triển trong checkout.
+
+## Cấu hình CLI
+
+Tạo file cấu hình từ mẫu đi kèm package.
+
+```bash
+vt-legal-reasoning --print-config-template > vt-legal-reasoning.toml
+```
+
+Các khóa TOML trùng tên biến `export` trong script. `[common]` áp dụng cho mọi task. `[issue]`, `[recall]`, `[application]`, `[conclusion]` và `[e2e]` áp dụng cho từng task. `[e2e.free]` và `[e2e.irac]` áp dụng riêng cho từng mode và kế thừa `[e2e]`.
+
+```toml
+[common]
+BENCHMARK_ROOT = "/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench"
+GENERATOR_MODEL = "Qwen/Qwen3-4B"
+
+[issue]
+EXPECTED_COUNT = 524
+
+[e2e]
+E2E_STRATEGY = "free"
+WORKERS = 100
+
+[e2e.irac]
+CONTEXT_WINDOW = 400000  # Chọn theo giới hạn của endpoint Generator.
+```
+
+CLI chọn file đầu tiên theo thứ tự `--config FILE`, `VT_LEGAL_REASONING_CONFIG`, `./vt-legal-reasoning.toml`, rồi `~/.config/vt-legal-reasoning/config.toml` (hoặc `$XDG_CONFIG_HOME/vt-legal-reasoning/config.toml`). File ở thư mục config người dùng cho phép chạy từ bất kỳ working directory nào. Nên dùng đường dẫn tuyệt đối cho runtime paths vì đường dẫn tương đối tính từ working directory.
+
+Thứ tự ghi đè từ thấp đến cao là mặc định trong code → `[common]` → task → mode E2E → biến môi trường → cờ CLI. Có thể dùng số và boolean TOML, chẳng hạn `MAX_STEPS = 64` và `RESUME = true`. Đặt `*_EXTRA_BODY` dưới dạng chuỗi JSON. Khai báo API key qua biến môi trường. CLI truyền các giá trị tới bộ kiểm tra cấu hình hiện tại của từng runner.
+
+## Dữ liệu runtime
 
 `BENCHMARK_ROOT` mặc định là `/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench`. Đây là thư mục runtime. Dữ liệu được mở ở chế độ chỉ đọc.
 
@@ -68,29 +101,23 @@ Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa c
 
 ## Chạy tác vụ
 
-Từ checkout đã cài package, dùng dispatcher hoặc gọi các script trong từng thư mục task.
-
 ```bash
-LIMIT=10 bash scripts/evaluate.sh issue
-LIMIT=10 bash scripts/evaluate.sh recall
-LIMIT=10 bash scripts/evaluate.sh application
-LIMIT=10 bash scripts/evaluate.sh conclusion
-LIMIT=10 E2E_STRATEGY=free bash scripts/evaluate.sh e2e
-LIMIT=10 E2E_STRATEGY=irac bash scripts/evaluate.sh e2e
+vt-legal-reasoning --task issue --limit 10
+vt-legal-reasoning --task recall --limit 10
+vt-legal-reasoning --task application --limit 10
+vt-legal-reasoning --task conclusion --limit 10
+vt-legal-reasoning --task e2e --strategy free --limit 10
+vt-legal-reasoning --task irac --limit 10
 ```
 
-Để chạy toàn bộ input, đặt `LIMIT=all`. Mỗi lệnh chạy một task.
+Mỗi lệnh chạy một task. Dùng `--limit all` để chọn toàn bộ input. `--task irac` tương đương `--task e2e --strategy irac`. Dùng `--mode validate-only` để kiểm tra dữ liệu và ghi summary mà không gọi endpoint hoặc mở index. Nếu run trả về exit code 1 do điểm chưa đủ, đọc `summary.json` để xem điểm hiện có, độ phủ và trạng thái từng nhóm lỗi.
 
 ```bash
-LIMIT=all bash MCQIssue/scripts/evaluate_mcq.sh
-LIMIT=all bash RuleRecall/scripts/evaluate_rule_recall.sh
-LIMIT=all bash LegalApplication/scripts/run_application.sh
-LIMIT=all bash LegalConclusion/scripts/evaluate_conclusion.sh
-LIMIT=all E2E_STRATEGY=free bash e2e/scripts/evaluate_e2e.sh
-LIMIT=all E2E_STRATEGY=irac bash e2e/scripts/evaluate_e2e.sh
+vt-legal-reasoning --config /path/to/benchmark.toml --task issue --mode validate-only
+CONTEXT_WINDOW=400000 vt-legal-reasoning --task irac --run-id irac-400k
 ```
 
-`MODE=validate-only` kiểm tra dữ liệu và ghi summary mà không gọi endpoint hoặc mở index. Nếu run trả về exit code 1 do điểm chưa đủ, đọc `summary.json` để xem điểm hiện có, độ phủ và trạng thái từng nhóm lỗi.
+Các script `.sh` vẫn dùng được từ checkout, ví dụ `LIMIT=10 bash scripts/evaluate.sh issue`. Chúng nạp source từ checkout và chọn Python theo thứ tự `PYTHON_BIN`, `VIRTUAL_ENV/bin/python`, `.venv/bin/python` của checkout, rồi `python3` trên `PATH`.
 
 ## Rule Recall
 
@@ -101,12 +128,11 @@ Scorer Lebench cho điểm cấp Điều và cấp văn bản theo phần thông
 Mỗi run lưu `rule_recall_results.jsonl`, `summary.json`, `config.json`, `run.log` và trace trong `conversations/`. Có thể chấm lại file kết quả của runner này hoặc của Lebench bằng scorer cục bộ.
 
 ```bash
-MODE=validate-only bash scripts/evaluate.sh recall
-LIMIT=10 RUN_ID=recall-b200 bash scripts/evaluate.sh recall
-RESUME=1 LIMIT=10 RUN_ID=recall-b200 bash scripts/evaluate.sh recall
-MODE=score-only RUN_ID=recall-rescore \
-  RESULTS_JSONL="${BENCHMARK_ROOT:-/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench}/RuleRecall/outputs/recall-b200/rule_recall_results.jsonl" \
-  bash scripts/evaluate.sh recall
+vt-legal-reasoning --task recall --mode validate-only
+vt-legal-reasoning --task recall --limit 10 --run-id recall-b200
+vt-legal-reasoning --task recall --limit 10 --run-id recall-b200 --resume
+RESULTS_JSONL="${BENCHMARK_ROOT:-/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench}/RuleRecall/outputs/recall-b200/rule_recall_results.jsonl" \
+  vt-legal-reasoning --task recall --mode score-only --run-id recall-rescore
 ```
 
 ## E2E-Free và E2E-IRAC
@@ -128,28 +154,24 @@ Chat endpoint phải hỗ trợ native OpenAI tool calls và trả `tool_calls` 
 Dùng `RUN_ID` cũ và giữ dataset, tập sample, model settings, prompt và phiên bản code tương thích. E2E kiểm tra cả corpus, embedding, tool schemas, resource budgets và strategy. Lỗi resume do fingerprint cần một run mới. Từng generation hoàn tất được checkpoint trước khi chấm.
 
 ```bash
-RESUME=1 RUN_ID=conclusion-b200 LIMIT=10 bash scripts/evaluate.sh conclusion
-RESUME=1 RUN_ID=irac-b200 LIMIT=10 E2E_STRATEGY=irac bash scripts/evaluate.sh e2e
+vt-legal-reasoning --task conclusion --resume --run-id conclusion-b200 --limit 10
+vt-legal-reasoning --task irac --resume --run-id irac-b200 --limit 10
 ```
 
 Dùng `GENERATION_JSONL` trỏ tới `generations.jsonl` của một run tương thích có `config.json` bên cạnh. Run mới đọc artifacts nguồn ở chế độ chỉ đọc, kế thừa tập sample của nguồn và có thể chọn ít hơn bằng `LIMIT`. Judge-only (alias `rejudge`) chấm lại final answer bằng Judge mới. E2E rejudge chỉ dùng dataset, generation và config của run nguồn, nên có thể chạy ở môi trường chỉ truy cập Judge. Trace và workspace của agent nằm trong run nguồn.
 
 ```bash
-MODE=judge-only RUN_ID=application-rejudge \
-  GENERATION_JSONL="$BENCHMARK_ROOT/LegalApplication/outputs/application-b200/generations.jsonl" \
-  bash scripts/evaluate.sh application
+GENERATION_JSONL="$BENCHMARK_ROOT/LegalApplication/outputs/application-b200/generations.jsonl" \
+  vt-legal-reasoning --task application --mode judge-only --run-id application-rejudge
 
-MODE=judge-only RUN_ID=conclusion-rejudge \
-  GENERATION_JSONL="$BENCHMARK_ROOT/LegalConclusion/outputs/conclusion-b200/generations.jsonl" \
-  bash scripts/evaluate.sh conclusion
+GENERATION_JSONL="$BENCHMARK_ROOT/LegalConclusion/outputs/conclusion-b200/generations.jsonl" \
+  vt-legal-reasoning --task conclusion --mode judge-only --run-id conclusion-rejudge
 
-MODE=rejudge RUN_ID=irac-rejudge E2E_STRATEGY=irac \
-  GENERATION_JSONL="$BENCHMARK_ROOT/e2e/outputs/irac/irac-b200/generations.jsonl" \
-  bash scripts/evaluate.sh e2e
+GENERATION_JSONL="$BENCHMARK_ROOT/e2e/outputs/irac/irac-b200/generations.jsonl" \
+  vt-legal-reasoning --task irac --mode rejudge --run-id irac-rejudge
 
-MODE=score-only RUN_ID=issue-rescore \
-  GENERATION_JSONL="$BENCHMARK_ROOT/MCQIssue/outputs/issue-b200/generations.jsonl" \
-  bash scripts/evaluate.sh issue
+GENERATION_JSONL="$BENCHMARK_ROOT/MCQIssue/outputs/issue-b200/generations.jsonl" \
+  vt-legal-reasoning --task issue --mode score-only --run-id issue-rescore
 ```
 
 Score-only dùng parser xác định và tính lại điểm MCQ tại chỗ. Lỗi endpoint hoặc envelope không đưa vào mẫu số MCQ. Bài làm sai định dạng, rỗng hoặc hết ngân sách được ghi là lỗi model và có F1 bằng 0 theo chính sách MCQ.
@@ -174,13 +196,14 @@ rsync -av --exclude='.git/' --exclude='.venv/' --exclude='input/' \
   ./ b200:~/vt-legal-reasoning-bench-code/
 ```
 
-Trên B200, cài môi trường một lần rồi cấu hình các endpoint đã chạy. Ví dụ kiểm tra input rồi chạy thử 10 sample.
+Trên B200, cài môi trường một lần rồi cấu hình các endpoint đã chạy. Có thể chuyển riêng wheel sang server và cài bằng `pip install /path/to/wheel.whl`. Ví dụ cài từ checkout, kiểm tra input rồi chạy thử 10 sample.
 
 ```bash
 cd ~/vt-legal-reasoning-bench-code
 export BENCHMARK_ROOT=/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench
 python3.12 -m venv .venv
-.venv/bin/python -m pip install -e .
-MODE=validate-only bash scripts/evaluate.sh e2e
-LIMIT=10 RUN_ID=irac-b200 E2E_STRATEGY=irac bash scripts/evaluate.sh e2e
+source .venv/bin/activate
+python -m pip install .
+vt-legal-reasoning --task e2e --mode validate-only
+vt-legal-reasoning --task irac --limit 10 --run-id irac-b200
 ```

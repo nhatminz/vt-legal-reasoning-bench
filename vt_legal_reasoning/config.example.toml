@@ -1,0 +1,103 @@
+# Bỏ dấu # ở những dòng cần thiết. Giá trị để nguyên comment lấy mặc định của runner.
+# Dùng đường dẫn tuyệt đối để chạy cùng cấu hình từ nhiều thư mục.
+
+[common]
+# BENCHMARK_ROOT = "/workspace/storage-shared/nlp/projects/vt-legal-reasoning-bench"
+# GENERATOR_BASE_URL = "http://127.0.0.1:8001/v1"
+# GENERATOR_MODEL = "Qwen/Qwen3-4B"
+# Để trống cả mode và effort (mặc định) để dùng cấu hình endpoint.
+# DeepSeek V4 nhận on, off, low, high, xhigh, max hoặc số nguyên 1–100.
+# Qwen3 nhận qwen3_on hoặc qwen3_off và dùng effort trống.
+# GENERATOR_THINKING_MODE = ""
+# DeepSeek V4 khi bật thinking nhận 1–100 hoặc low (25), high (50), xhigh (75), max (100).
+# Để trống effort khi mode là off hoặc default.
+# GENERATOR_REASONING_EFFORT = ""
+# Dùng biến môi trường GENERATOR_API_KEY, JUDGE_API_KEY và EMBEDDING_API_KEY cho các khóa thật.
+# JUDGE_MODEL = "DeepSeek-V4.1-Flash-1017"
+# JUDGE_RESPONSE_FORMAT = "json_schema"  # Hoặc json_object, none.
+# JUDGE_JSON_RETRIES = 2
+# API_MAX_RETRIES = 3
+# RETRY_BACKOFF_SECONDS = 2
+# MODE = "full"
+# LIMIT = "all"
+# RUN_ID = ""
+# RESUME = false
+
+[issue]
+# PROJECT_ROOT = "/path/to/MCQIssue"
+# INPUT_JSONL = "/path/to/mcq.jsonl"
+# OUTPUT_DIR = "/path/to/outputs/issue"
+# EXPECTED_COUNT = 524
+# GENERATOR_MAX_OUTPUT_TOKENS = 65536
+# GENERATOR_CONCURRENCY = 30
+# BATCH_SIZE = 30
+# SAVE_REASONING_CONTENT = false
+# API_TIMEOUT_SECONDS = 1800
+# GENERATION_JSONL = "/path/to/generations.jsonl"  # Với MODE = "score-only".
+
+[recall]
+# INPUT_JSONL = "/path/to/rule_recall_latest.jsonl"
+# CORPUS_DIR = "/path/to/vietnamese-legal-corpus"
+# OUTPUT_DIR = "/path/to/outputs/recall"
+# GENERATOR_MAX_OUTPUT_TOKENS = 131072
+# GENERATOR_CONCURRENCY = 100
+# BATCH_SIZE = 100
+# WORKERS = 100
+# MAX_STEPS = 64
+# CONTEXT_WINDOW = 262144
+# API_TIMEOUT_SECONDS = 600
+# EMBEDDING_BASE_URL = "http://172.29.131.136:8000/v1"
+# EMBEDDING_MODEL = "Nemotron-3-Embed-8B-BF16"
+# EMBEDDING_INDEX_MODEL = ""  # Tên checkpoint trong manifest nếu dùng alias khác.
+# RESULTS_JSONL = "/path/to/rule_recall_results.jsonl"  # Với MODE = "score-only".
+
+[application]
+# INPUT_JSONL = "/path/to/rule_application_latest.jsonl"
+# JUDGE_BASE_URL = "http://172.29.62.173:8000/v1"
+# MAX_OUTPUT_TOKENS = 65536  # Alias cũ đặt ngân sách cho cả Generator và Judge.
+# JUDGE_CONCURRENCY = 30
+# GENERATION_JSONL = "/path/to/generations.jsonl"  # Với MODE = "judge-only".
+
+[conclusion]
+# INPUT_JSONL = "/path/to/rule_conclusion_latest.jsonl"
+# JUDGE_BASE_URL = "http://172.29.116.48:8000/v1"
+# JUDGE_MAX_OUTPUT_TOKENS = 65536
+# JUDGE_CONCURRENCY = 30
+
+[e2e]
+# Cấu hình dùng chung cho Free và IRAC.
+# E2E_STRATEGY = "free"  # Mode mặc định khi gọi --task e2e.
+# INPUT_JSONL = "/path/to/e2e_latest.jsonl"
+# CORPUS_DIR = "/path/to/vietnamese-legal-corpus"
+# GENERATOR_MAX_OUTPUT_TOKENS = 131072
+# GENERATOR_CONCURRENCY = 100
+# Để trống mode và effort khi dùng EXTRA_BODY để điều khiển thinking.
+# GENERATOR_EXTRA_BODY = '{"chat_template_kwargs":{"enable_thinking":true}}'  # JSON của endpoint.
+# GENERATOR_REASONING_FIELD = "omit"
+# SAVE_REASONING_CONTENT = true
+# JUDGE_BASE_URL = "http://172.29.116.48:8000/v1"
+# Judge DeepSeek mặc định bật thinking với effort 75. Chọn default để dùng cấu hình endpoint.
+# JUDGE_THINKING_MODE = "on"
+# JUDGE_REASONING_EFFORT = 75
+# JUDGE_EXTRA_BODY = ''  # JSON object nếu cần truyền tùy chọn của endpoint.
+# JUDGE_MAX_OUTPUT_TOKENS = 131072
+# JUDGE_CONCURRENCY = 100
+# BATCH_SIZE = 100
+# WORKERS = 100
+# SEARCH_THREADS = 1
+# MAX_STEPS = 64
+# CONTEXT_WINDOW = 262144
+# VERBOSITY = 0
+# API_TIMEOUT_SECONDS = 600
+# EMBEDDING_BASE_URL = "http://172.29.131.136:8000/v1"
+# EMBEDDING_MODEL = "Nemotron-3-Embed-8B-BF16"
+# EMBEDDING_TIMEOUT_SECONDS = 600  # Mặc định theo API_TIMEOUT_SECONDS.
+
+[e2e.free]
+# Override chỉ cho --task e2e --strategy free (hoặc --task e2e-free).
+# OUTPUT_DIR = "/path/to/outputs/free"
+
+[e2e.irac]
+# Override chỉ cho --task irac (hoặc --task e2e --strategy irac).
+# OUTPUT_DIR = "/path/to/outputs/irac"
+# CONTEXT_WINDOW = 400000  # Khi model và endpoint hỗ trợ.

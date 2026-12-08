@@ -1,0 +1,2 @@
+# Chạy từ thư mục gốc repo. Pip cài thư viện, CLI và các dependency trong pyproject.toml.
+.

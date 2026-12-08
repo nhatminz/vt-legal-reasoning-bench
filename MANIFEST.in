@@ -1,0 +1,3 @@
+include requirements.txt
+include scripts/*.sh */scripts/*.sh
+include */tests/*.py

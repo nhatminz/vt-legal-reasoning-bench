@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from e2e_evaluation.config import E2EConfig
+from vt_legal_reasoning.cli import main
+from vt_legal_reasoning.config import CONFIG_ENV, CONFIG_FILENAME, runner_environment
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_configuration_layers_and_mode_specific_settings(tmp_path):
+    path = tmp_path / "eval.toml"
+    path.write_text(
+        '[common]\nLIMIT = 10\nBATCH_SIZE = 8\nGENERATOR_THINKING_MODE = "qwen3_on"\n'
+        '[issue]\nEXPECTED_COUNT = 42\n'
+        '[e2e]\nE2E_STRATEGY = "irac"\nBATCH_SIZE = 6\nMAX_STEPS = 64\n'
+        '[e2e.free]\nLIMIT = 5\n'
+        '[e2e.irac]\nCONTEXT_WINDOW = 500000\nSAVE_REASONING_CONTENT = false\nGENERATOR_THINKING_MODE = ""\n',
+        encoding="utf-8",
+    )
+    issue = runner_environment("issue", path, {}, {})
+    assert issue == {"LIMIT": "10", "BATCH_SIZE": "8", "GENERATOR_THINKING_MODE": "qwen3_on", "EXPECTED_COUNT": "42"}
+
+    irac = E2EConfig.from_env(runner_environment("e2e", path, {}, {}))
+    assert irac.strategy == "irac" and irac.context_window == 500000 and irac.max_steps == 64
+    assert not irac.save_reasoning and irac.run.generator.parameters == {}
+    assert irac.run.judge.parameters["chat_template_kwargs"] == {"thinking": True, "reasoning_effort": 75}
+
+    process = {"E2E_STRATEGY": "free", "BATCH_SIZE": "4", "GENERATOR_API_KEY": "fixture-key"}
+    free = E2EConfig.from_env(runner_environment("e2e", path, process, {"LIMIT": "2"}))
+    assert free.strategy == "free" and free.run.limit == 2 and free.run.batch_size == 4
+    assert free.save_reasoning and free.context_window == 262144
+    assert free.run.generator.api_key == "fixture-key"
+    assert free.run.generator.parameters == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert runner_environment("e2e", path, {}, {}, strategy="free")["LIMIT"] == "5"
+    assert runner_environment("e2e", path, process, {}, strategy="irac")["E2E_STRATEGY"] == "irac"
+
+
+def test_config_discovery_order(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    user = tmp_path / "user-config/vt-legal-reasoning/config.toml"
+    user.parent.mkdir(parents=True)
+    user.write_text("[common]\nLIMIT = 1\n", encoding="utf-8")
+    env = {"XDG_CONFIG_HOME": str(user.parents[1])}
+    assert runner_environment("issue", None, env, {})["LIMIT"] == "1"
+
+    local = tmp_path / CONFIG_FILENAME
+    local.write_text("[common]\nLIMIT = 2\n", encoding="utf-8")
+    assert runner_environment("issue", None, env, {})["LIMIT"] == "2"
+
+    env_file = tmp_path / "env.toml"
+    env_file.write_text("[common]\nLIMIT = 3\n", encoding="utf-8")
+    env[CONFIG_ENV] = str(env_file)
+    assert runner_environment("issue", None, env, {})["LIMIT"] == "3"
+    assert runner_environment("issue", local, env, {})["LIMIT"] == "2"
+    with pytest.raises(FileNotFoundError, match="missing.toml"):
+        runner_environment("issue", tmp_path / "missing.toml", env, {})
+
+
+@pytest.mark.parametrize(("toml", "error"), [
+    ('[e2e]\nCONTEXT_WIDNOW = 500000\n', "unknown setting"),
+    ('[common]\nPYTHONPATH = "/wrong/path"\n', "unknown setting"),
+    ('[irac]\nLIMIT = 2\n', "unknown section"),
+    ('[e2e.irac]\nE2E_STRATEGY = "free"\n', "Set E2E_STRATEGY"),
+    ('[common]\nGENERATOR_EXTRA_BODY = {}\n', "must be a string"),
+    ('[common\nLIMIT = 2\n', "Expected"),
+])
+def test_config_errors_name_the_file(tmp_path, toml, error):
+    path = tmp_path / "bad.toml"
+    path.write_text(toml, encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"bad\.toml:.*{error}"):
+        runner_environment("issue", path, {}, {})
+
+
+def test_irac_alias_and_cli_resume_flags(tmp_path, monkeypatch):
+    path = tmp_path / "eval.toml"
+    path.write_text('[e2e.irac]\nCONTEXT_WINDOW = 500000\n', encoding="utf-8")
+    monkeypatch.setenv("E2E_STRATEGY", "free")
+    monkeypatch.setenv("RESUME", "1")
+
+    def handoff(executable, command, env):
+        assert executable == sys.executable and command == [sys.executable, "-m", "e2e_evaluation"]
+        assert env["E2E_STRATEGY"] == "irac" and env["CONTEXT_WINDOW"] == "500000"
+        assert env["MODE"] == "validate-only" and env["RESUME"] == "0" and env["RUN_ID"] == "fresh"
+        raise SystemExit(0)
+
+    monkeypatch.setattr("vt_legal_reasoning.cli.os.execve", handoff)
+    with pytest.raises(SystemExit) as result:
+        main(["--task", "irac", "--config", str(path), "--mode", "validate-only", "--no-resume", "--run-id", "fresh"])
+    assert result.value.code == 0
+
+
+def test_cli_resumes_legacy_issue_run_from_another_directory(tmp_path):
+    runtime = tmp_path / "runtime"
+    project = runtime / "MCQIssue"
+    input_path = project / "input/mcq.jsonl"
+    input_path.parent.mkdir(parents=True)
+    row = {"id": "case", "category": "Civil", "muc_do": "de", "question": "Tình huống?",
+           "options": {option: f"Phương án {option}" for option in "ABCDE"}, "answer": ["A"], "num_correct": 1}
+    input_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    env = {"BENCHMARK_ROOT": str(runtime), "MODE": "validate-only", "EXPECTED_COUNT": "1", "RUN_ID": "legacy"}
+    subprocess.run(["bash", str(ROOT / "scripts/evaluate.sh"), "issue"], cwd=cwd,
+                   env={**env, "PYTHON_BIN": sys.executable}, capture_output=True, check=True, text=True)
+    run_dir = project / "outputs/legacy"
+    snapshot = (run_dir / "config.json").read_bytes()
+    path = cwd / CONFIG_FILENAME
+    path.write_text(f'[common]\nBENCHMARK_ROOT = {json.dumps(str(runtime))}\n[issue]\nEXPECTED_COUNT = 1\n',
+                    encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-m", "vt_legal_reasoning", "--task", "issue", "--mode", "validate-only",
+         "--run-id", "legacy", "--resume"],
+        cwd=cwd, env={"PYTHONPATH": f"{ROOT}:{ROOT / 'MCQIssue/src'}"}, capture_output=True, check=True, text=True,
+    )
+    assert "input_validated" in result.stdout
+    assert (run_dir / "config.json").read_bytes() == snapshot
