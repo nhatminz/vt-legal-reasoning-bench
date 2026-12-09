@@ -13,7 +13,7 @@
 # Dùng biến môi trường GENERATOR_API_KEY, JUDGE_API_KEY và EMBEDDING_API_KEY cho các khóa thật.
 # JUDGE_MODEL = "DeepSeek-V4.1-Flash-1017"
 # JUDGE_RESPONSE_FORMAT = "json_schema"  # Hoặc json_object, none.
-# JUDGE_JSON_RETRIES = 2
+# JUDGE_JSON_RETRIES = 5  # Tối đa sáu lượt trả JSON, tính cả lần gọi đầu tiên.
 # API_MAX_RETRIES = 3
 # RETRY_BACKOFF_SECONDS = 2
 # MODE = "full"

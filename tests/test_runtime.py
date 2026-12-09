@@ -48,6 +48,7 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
         assert direct.judge.concurrency == concurrency
         assert direct.judge.max_output_tokens == tokens
         assert direct.judge.context_window is None
+        assert direct.judge_json_retries == 5
     expected_output = BENCHMARK_ROOT / project / "outputs"
     if task == "e2e":
         expected_output /= "free"
@@ -64,7 +65,8 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
         '"${EMBEDDING_BASE_URL-unset}" "${EMBEDDING_MODEL-unset}" '
         '"${JUDGE_THINKING_MODE-unset}" "${JUDGE_REASONING_EFFORT-unset}" '
         '"${MAX_STEPS-unset}" "$GENERATOR_CONTEXT_WINDOW" "${JUDGE_CONTEXT_WINDOW-unset}" '
-        '"$GENERATOR_EXTRA_BODY" "${GENERATOR_THINKING_MODE-unset}" "${GENERATOR_REASONING_EFFORT-unset}"\n',
+        '"$GENERATOR_EXTRA_BODY" "${GENERATOR_THINKING_MODE-unset}" "${GENERATOR_REASONING_EFFORT-unset}" '
+        '"${JUDGE_JSON_RETRIES-unset}"\n',
         encoding="utf-8",
     )
     probe.chmod(0o755)
@@ -82,7 +84,7 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
         assert defaults[16:21] == [
             "http://172.29.131.136:8000/v1", "Nemotron-3-Embed-8B-BF16", "unset", "unset", "64",
         ]
-    assert defaults[21:] == ["auto", "auto" if has_judge else "unset", "", "unset", "unset"]
+    assert defaults[21:] == ["auto", "auto" if has_judge else "unset", "", "unset", "unset", "5" if has_judge else "unset"]
     if task == "e2e":
         assert defaults[8] == "free"
 
@@ -92,7 +94,8 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
     overrides = {"GENERATOR_MAX_OUTPUT_TOKENS": "1024", "GENERATOR_CONCURRENCY": "5", "BATCH_SIZE": "7",
                  "CONTEXT_WINDOW": "8192", "GENERATOR_EXTRA_BODY": extra_body}
     if has_judge:
-        overrides.update(JUDGE_MAX_OUTPUT_TOKENS="2048", JUDGE_CONCURRENCY="4", JUDGE_CONTEXT_WINDOW="16384")
+        overrides.update(JUDGE_MAX_OUTPUT_TOKENS="2048", JUDGE_CONCURRENCY="4", JUDGE_CONTEXT_WINDOW="16384",
+                         JUDGE_JSON_RETRIES="3")
     if uses_harness:
         overrides.update(WORKERS="3", EMBEDDING_BASE_URL="http://localhost:9000/v1", EMBEDDING_MODEL="",
                          MAX_STEPS="9")
@@ -112,6 +115,7 @@ def test_runtime_defaults_and_script_overrides_from_other_directory(task, tmp_pa
         assert dispatched[15:18] == ["3", "http://localhost:9000/v1", ""]
         assert dispatched[20] == "9"
     assert dispatched[21:24] == ["8192", "16384" if has_judge else "unset", extra_body]
+    assert dispatched[26] == ("3" if has_judge else "unset")
     if task == "e2e":
         assert dispatched[8] == "irac"
         assert dispatched[18:20] == ["off", ""]

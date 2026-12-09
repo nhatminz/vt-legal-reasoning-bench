@@ -94,7 +94,7 @@ Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa c
 - `GENERATOR_EXTRA_BODY` áp dụng cho cả năm task. Điền các tham số thinking theo chat template của model đang serve. Chuỗi trống hoặc `{}` dùng mặc định endpoint. Các file `.sh` export biến này dưới dạng JSON, ví dụ `export GENERATOR_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":true,"force_nonempty_content":true}}'`. Trong TOML có thể dùng `GENERATOR_EXTRA_BODY = { chat_template_kwargs = { enable_thinking = true, force_nonempty_content = true } }`. Các trường protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
 - Với Judge của E2E, runner mặc định bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng mặc định endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác. DeepSeek V4 trên vLLM hỗ trợ `on`, `off`, `low`, `high`, `xhigh`, `max` và effort từ 1–100. Qwen3 hỗ trợ `qwen3_on` và `qwen3_off` với effort trống. Khi dùng `JUDGE_EXTRA_BODY` để điều khiển thinking, để trống hai biến thinking của Judge.
 - `GENERATOR_MAX_OUTPUT_TOKENS` của E2E và Rule Recall và `JUDGE_MAX_OUTPUT_TOKENS` của E2E mặc định là 131072 token (128k) mỗi request. Các task còn lại dùng mặc định 65536 token.
-- `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra kết quả với schema cục bộ và có `JUDGE_JSON_RETRIES` lần sửa JSON, sau lời gọi đầu tiên.
+- `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra schema cục bộ. `JUDGE_JSON_RETRIES` mặc định là `5`, tương ứng tối đa sáu lượt trả kết quả có cấu trúc cho mỗi mẫu, tính cả lượt đầu. Có thể ghi đè qua TOML hoặc biến môi trường. Retry HTTP dùng chính sách riêng.
 - `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. Với Rule Recall và E2E, `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `WORKERS` mặc định là 100. Để chạy trên 100 mẫu đồng thời, tăng cả ba biến. Generation lấy giới hạn nhỏ nhất trong ba biến và số mẫu còn lại. E2E mặc định `JUDGE_CONCURRENCY=100`. Các task còn lại dùng batch và concurrency mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
 
 ### Context theo endpoint
@@ -182,10 +182,30 @@ GENERATION_JSONL="$BENCHMARK_ROOT/MCQIssue/outputs/issue-b200/generations.jsonl"
 
 Score-only dùng parser xác định và tính lại điểm MCQ tại chỗ. Lỗi endpoint hoặc envelope không đưa vào mẫu số MCQ. Bài làm sai định dạng, rỗng hoặc hết ngân sách được ghi là lỗi model và có F1 bằng 0 theo chính sách MCQ.
 
+### Rule Application và lỗi evidence
+
+Judge sao chép đoạn ngắn nhất đủ chứng minh điểm từ `model_answer`. Validator ưu tiên đoạn trích chính xác, sau đó dùng Unicode NFC và chuẩn hóa khoảng trắng. Bước đối chiếu định dạng chỉ xử lý cặp dấu nhấn Markdown đơn giản, backtick nội dòng và các kiểu ngoặc kép tương đương. Evidence đã đối chiếu được lưu lại dưới dạng đoạn liên tục nguyên văn từ câu trả lời. `raw_judge_response` giữ phản hồi Judge để kiểm tra lại.
+
+`errors.jsonl` phân biệt `invalid_judge_json`, `invalid_judge_schema` và `invalid_judge_evidence` cho Rule Application. `calls[].validation_errors` chứa toàn bộ lỗi evidence của phản hồi đã qua kiểm tra cấu trúc, gồm `issue_id`, `criterion_id`, vị trí từ 0, nội dung và lý do. Vị trí `null` chỉ cả trường evidence, chẳng hạn trường bị thiếu hoặc điểm dương có danh sách rỗng. Lượt sửa nhận lại phản hồi trước, các lỗi và `model_answer`. Runner kiểm tra tiêu chí đã hợp lệ và các đoạn trích hợp lệ được giữ lại trước khi ghi kết quả.
+
+Kết quả Rule Application mới mang version `imrs_evidence_v2` trong `config.json`, `evaluations.jsonl` và `summary.json`. Dùng lệnh sau để tiếp tục một run v2 với cùng cấu hình và tập mẫu. Runner lấy câu trả lời từ checkpoint và chỉ gọi Judge cho các mẫu có generation nhưng còn thiếu evaluation, kể cả mẫu hết retry trước đó.
+
+```bash
+RESUME=1 RUN_ID='<run-v2>' bash scripts/evaluate.sh application
+```
+
+Để chấm theo protocol mới từ run cũ, tạo run `judge-only` và dùng `generations.jsonl` đã lưu cùng dataset cũ. Mọi generation hợp lệ được chọn sẽ được chấm theo v2 trong thư mục riêng. Để resume run `judge-only`, truyền lại `MODE`, `GENERATION_JSONL` và `RUN_ID` như cũ, rồi thêm `RESUME=1`.
+
+```bash
+MODE=judge-only RUN_ID=application-v2 \
+  GENERATION_JSONL='/path/to/old-run/generations.jsonl' \
+  bash scripts/evaluate.sh application
+```
+
 ## Điểm và artifacts
 
 - **Issue Spotting.** `issue_score` là trung bình theo sample của \(2TP / (2TP + FP + FN)\). Summary còn có macro precision, macro recall, exact match và breakdown theo category, độ khó (`muc_do`), số đáp án đúng và loại câu hỏi.
-- **IMRS.** Điểm issue bằng tổng điểm criterion chia cho hai lần số criterion. Điểm case bằng trung bình điểm issue. `application_score` là trung bình các case hợp lệ. `reference_verdict` giúp Judge đối chiếu. Evidence do Judge trích từ model answer, so khớp sau khi chuẩn hóa Unicode NFC và khoảng trắng. Case có issue cần review hoặc rubric rỗng giữ lại điểm từng issue đã chấm và được đánh dấu `needs_review`.
+- **IMRS.** Điểm issue bằng tổng điểm criterion chia cho hai lần số criterion. Điểm case bằng trung bình điểm issue. `application_score` là trung bình các case hợp lệ. `reference_verdict` giúp Judge đối chiếu. Case có issue cần review hoặc rubric rỗng giữ lại điểm từng issue đã chấm và được đánh dấu `needs_review`.
 - **CMDRS.** Điểm case bằng tổng điểm criterion chia cho hai lần số criterion. Criterion dùng 0, 1, 2, hoặc `null` kèm `reference_problem` khi tham chiếu không thể chấm công bằng. `conclusion_score` là trung bình các case hợp lệ. `e2e_score` là alias của cùng số điểm.
 - **Coverage.** `score_denominator` là số case có điểm và `score_coverage` là tỷ lệ trên tập đã chọn. `score_complete` phản ánh tập đã chọn, kể cả khi chạy một subset. `score_partial` đánh dấu khi có điểm hợp lệ và còn case chưa chấm được. Điểm tổng hợp là `null` khi mẫu số bằng 0.
 

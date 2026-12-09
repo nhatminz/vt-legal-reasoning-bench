@@ -170,7 +170,10 @@ class JudgeJournal:
         if saved["run_fingerprint"] != self.snapshot["run_fingerprint"]:
             changed = sorted(key for key in previous.keys() | self.identity.keys()
                              if previous.get(key) != self.identity.get(key))
-            raise ValueError(f"Resume fingerprint mismatch. Changed fields: {', '.join(changed)}")
+            message = f"Resume fingerprint mismatch. Changed fields: {', '.join(changed)}"
+            if "judge_validation_protocol" in changed:
+                message += ". Use MODE=judge-only with the existing GENERATION_JSONL and a new RUN_ID"
+            raise ValueError(message)
         rows = recover_jsonl(self.path / GENERATIONS, self.logger)
         if self.generator is None and rows:
             raise ValueError("Unexpected generations in a validate-only run")
@@ -188,6 +191,7 @@ class JudgeJournal:
                     or row.get("judge_model") != self.judge["model"]
                     or row.get("evaluation_fingerprint") != self.snapshot["run_fingerprint"]
                     or row.get("evaluation_metric") != self.identity["evaluation_metric"]
+                    or row.get("judge_validation_protocol") != self.identity.get("judge_validation_protocol")
                     or not isinstance(row.get("raw_judge_response"), str)
                     or not isinstance(metadata, dict) or not isinstance(metadata.get("calls"), list)):
                 raise ValueError(f"Invalid evaluation checkpoint for {name!r}")
@@ -243,6 +247,8 @@ class JudgeJournal:
                "evaluation_fingerprint": self.snapshot["run_fingerprint"],
                "generation_sha256": self.generations[name]["generation_sha256"],
                "metadata": {"calls": calls, "completed_at": now()}}
+        if "judge_validation_protocol" in self.identity:
+            row["judge_validation_protocol"] = self.identity["judge_validation_protocol"]
         append_jsonl(self.path / EVALUATIONS, row)
         self.evaluations[name] = row
         self.record_retries(sample, "evaluation", calls)
@@ -356,6 +362,8 @@ class JudgeJournal:
             summary["missing_generation_doc_names"] = [name for name in self.samples if name not in self.generations]
         if fatal_error:
             summary["fatal_error"] = fatal_error
+        if "judge_validation_protocol" in self.identity:
+            summary["evaluation_configuration"]["judge_validation_protocol"] = self.identity["judge_validation_protocol"]
         if telemetry is not None:
             summary.update(telemetry(summary))
         atomic_json(self.path / "summary.json", summary)

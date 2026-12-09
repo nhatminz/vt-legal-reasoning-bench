@@ -325,7 +325,7 @@ class JudgeRunConfig:
             Endpoint.from_env(env, "JUDGE", task) if mode != "validate-only" else None,
             seconds(env, "API_TIMEOUT_SECONDS", 600 if task == "e2e" else 1800),
             integer(env, "API_MAX_RETRIES", 3, minimum=0),
-            integer(env, "JUDGE_JSON_RETRIES", 2, minimum=0),
+            integer(env, "JUDGE_JSON_RETRIES", 5, minimum=0),
             seconds(env, "RETRY_BACKOFF_SECONDS", 2, zero_allowed=True),
         )
 

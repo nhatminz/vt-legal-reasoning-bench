@@ -16,6 +16,7 @@ import httpx
 from .config import Endpoint, JudgeRunConfig
 from .context import context_overflow_message, output_token_budget, retry_output_budget
 from .storage import strict_json
+from .validation import JudgeRepair, JudgeValidationError
 
 TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens", "cached_tokens")
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
@@ -242,33 +243,40 @@ class EvaluationClient:
             await asyncio.sleep(delay)
 
     async def request(self, sample_id: str, make_messages, *, schema: dict | None = None,
-                      schema_name: str | None = None, parse=None):
+                      schema_name: str | None = None, parse=None, detailed_repair: bool = False):
         calls = []
         repair = None
         attempts = self.config.judge_json_retries + 1 if parse is not None else 1
         for index in range(attempts):
             content, call = await self._post(sample_id, self._body(make_messages(repair), schema, schema_name), calls)
             finish = call["finish_reason"]
-            kind = None
+            errors = []
             if finish in TRUNCATED_FINISH_REASONS:
-                kind, repair = "output_budget_failure", "Completion reached the output token budget"
+                kind, message = "output_budget_failure", "Completion reached the output token budget"
             elif finish not in {"stop", None}:
-                kind, repair = "incomplete_response", f"Incomplete completion (finish_reason={finish})"
+                kind, message = "incomplete_response", f"Incomplete completion (finish_reason={finish})"
             elif not content or not content.strip():
-                kind, repair = "empty_answer", "Missing final message.content"
+                kind, message = "empty_answer", "Missing final message.content"
             elif parse is None:
                 return content, None, calls
             else:
                 try:
                     return content, parse(content), calls
+                except JudgeValidationError as exc:
+                    kind, message = exc.kind, str(exc)
+                    errors = redact_json(exc.errors, self.keys)
                 except (ValueError, RecursionError) as exc:
-                    kind, repair = "invalid_judge_json", str(exc)
+                    kind, message = "invalid_judge_json", str(exc)
 
-            repair = redact(repair, self.keys)
-            call.update(error_type=kind, error=repair, raw_response=content)
+            message = redact(message, self.keys)
+            call.update(error_type=kind, error=message, raw_response=content)
+            if errors:
+                call["validation_errors"] = errors
             if parse is None:
-                raise RequestFailure(kind, repair, calls, failure_type="model")
-            self.logger.warning("Judge validation failed id=%r request=%s details=%s", sample_id, call["request_id"], repair)
+                raise RequestFailure(kind, message, calls, failure_type="model")
+            self.logger.warning("Judge validation failed id=%r request=%s type=%s details=%s",
+                                sample_id, call["request_id"], kind, message)
+            repair = JudgeRepair(content, kind, errors or [{"reason": message}]) if detailed_repair else message
             if index + 1 < attempts:
                 await asyncio.sleep(retry_delay(self.config.retry_backoff, index))
-        raise RequestFailure(kind, f"Judge exhausted structured output attempts: {repair}", calls)
+        raise RequestFailure(kind, f"Judge exhausted structured output attempts: {message}", calls)
