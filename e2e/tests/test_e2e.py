@@ -222,6 +222,8 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         irac_summary = asyncio.run(pipeline.run(irac, judge_transport=httpx.MockTransport(judge)))
         assert manager_starts == [("free", 2), ("irac", 2)] and len(embedding_bodies) == 4
         assert len(generator_bodies) == 14 and len(judge_bodies) == 4
+        assert {body["messages"][0]["content"] for body in generator_bodies[:7]} == {pipeline.strategy_prompt("free")}
+        assert {body["messages"][0]["content"] for body in generator_bodies[7:]} == {pipeline.strategy_prompt("irac")}
         free_snapshot = json.loads((config.run_dir / "config.json").read_text())["identity"]
         irac_snapshot = json.loads((irac.run_dir / "config.json").read_text())["identity"]
         changed = {key for key in free_snapshot if free_snapshot[key] != irac_snapshot[key]}
@@ -361,9 +363,12 @@ def test_final_turn_failures_are_not_generations(tmp_path, result, status):
 def test_strategy_prompt_and_judge_protocol_are_shared():
     free = pipeline.strategy_prompt("free")
     irac = pipeline.strategy_prompt("irac")
-    assert "Không bắt buộc gọi bất kỳ công cụ nào" in free
+    assert "tự quyết định có cần dùng công cụ" in free
     assert "Đầu vào là tình huống thực tế trong `facts_clean`" in free
-    assert all(heading in irac for heading in ("## I", "## R", "## A", "## C"))
+    assert irac.startswith(free + "\n\n## 5. Quy trình IRAC")
+    instructions = irac.removeprefix(free + "\n\n")
+    assert all(heading in instructions for heading in ("### I", "### R", "### A", "### C"))
+    assert "bắt buộc truy xuất" in instructions
     for system in (free, irac):
         assert "facts_clean" in system and "submit_rules" not in system
     assert judge_protocol(e2e=True).parse is judge_protocol().parse

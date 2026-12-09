@@ -35,10 +35,16 @@ from .config import E2EConfig
 def strategy_prompt(strategy: str) -> str:
     if strategy not in {"free", "irac"}:
         raise ValueError("E2E_STRATEGY must be free or irac")
-    content = files(__package__).joinpath("prompts", f"skill_judicial_conclusion_{strategy}.md").read_text("utf-8").strip()
-    if not content:
-        raise ValueError("E2E system prompt must not be empty")
-    return content
+    prompts = files(__package__).joinpath("prompts")
+    base = prompts.joinpath("skill_judicial_conclusion_free.md").read_text("utf-8").strip()
+    if not base:
+        raise ValueError("E2E base system prompt must not be empty")
+    if strategy == "free":
+        return base
+    irac = prompts.joinpath("skill_judicial_conclusion_irac.md").read_text("utf-8").strip()
+    if not irac:
+        raise ValueError("E2E IRAC instructions must not be empty")
+    return f"{base}\n\n{irac}"
 
 
 def _e2e_identity(config: E2EConfig, corpus: CorpusSnapshot) -> dict:
