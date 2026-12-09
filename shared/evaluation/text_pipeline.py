@@ -15,7 +15,7 @@ from .workflow import bounded_map, pipelined_batches, run_log
 
 async def run_text(config, samples, digest: str, *, generator_messages, judge: JudgeProtocol, prompts: dict,
                    implementation: str, metric: str, score_field: str, main_score: str, category_of=None,
-                   additional_identity=None, generator_transport=None, judge_transport=None) -> dict:
+                   additional_identity=None, generator_transport=None, judge_transport=None, summary_telemetry=None) -> dict:
     """Batch text-only generation and judging for the two rubric tasks."""
     check_expected_count(config, len(samples))
     source = read_source(config, samples, digest)
@@ -28,7 +28,13 @@ async def run_text(config, samples, digest: str, *, generator_messages, judge: J
     prepare_run(config)
     with run_lock(config.run_dir / ".run.lock"), run_log(config.run_dir / "run.log", config.task) as logger:
         journal = JudgeJournal(config, selected, snapshot, source, logger, parse_evaluation=judge.parse,
-                               score_field=score_field, main_score=main_score, category_of=category_of)
+                               score_field=score_field, main_score=main_score, category_of=category_of,
+                               replay_evaluation=judge.replay)
+        telemetry = (lambda summary: summary_telemetry(journal, summary)) if summary_telemetry else None
+
+        def summarize(status, **kwargs):
+            return journal.summarize(status, telemetry=telemetry, **kwargs)
+
         logger.info("Run start id=%s mode=%s input=%d selected=%d fingerprint=%s",
                     config.run_id, config.mode, len(samples), len(selected), snapshot["run_fingerprint"])
         log_contexts(config, logger)
@@ -36,25 +42,25 @@ async def run_text(config, samples, digest: str, *, generator_messages, judge: J
             if file_hash(config.input_path) != digest:
                 raise ValueError("Input dataset changed during validation")
             if config.mode == "validate-only":
-                return journal.summarize("input_validated")
+                return summarize("input_validated")
             journal.import_generations()
-            journal.summarize("running")
-            await _execute(config, journal, generator_messages, judge, generator_transport, judge_transport)
+            summarize("running")
+            await _execute(config, journal, generator_messages, judge, generator_transport, judge_transport, summarize)
             if file_hash(config.input_path) != digest:
                 raise ValueError("Input dataset changed during evaluation")
             if source is not None:
                 source.verify_unchanged()
-            result = journal.summarize("finished")
+            result = summarize("finished")
             logger.info("Run end status=%s counts=%s", result["status"], result["counts"])
             return result
         except BaseException as exc:
             status = "interrupted" if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) else "failed"
-            journal.summarize(status, fatal_error=None if status == "interrupted" else type(exc).__name__)
+            summarize(status, fatal_error=None if status == "interrupted" else type(exc).__name__)
             logger.error("Run ended status=%s event=%s", status, type(exc).__name__)
             raise
 
 
-async def _execute(config, journal, generator_messages, protocol, generator_transport, judge_transport):
+async def _execute(config, journal, generator_messages, protocol, generator_transport, judge_transport, summarize):
     targets = list(journal.samples.values())
     async with AsyncExitStack() as stack:
         generator = None
@@ -93,6 +99,6 @@ async def _execute(config, journal, generator_messages, protocol, generator_tran
         async def judge_batch(batch):
             await bounded_map([sample for sample in batch if sample.doc_name in journal.generations
                                and sample.doc_name not in journal.evaluations], config.judge.concurrency, evaluate)
-            journal.summarize("running")
+            summarize("running")
 
         await pipelined_batches(targets, config.batch_size, generate_batch, judge_batch)

@@ -184,11 +184,19 @@ Score-only dùng parser xác định và tính lại điểm MCQ tại chỗ. L�
 
 ### Rule Application và lỗi evidence
 
-Judge sao chép đoạn ngắn nhất đủ chứng minh điểm từ `model_answer`. Validator ưu tiên đoạn trích chính xác, sau đó dùng Unicode NFC và chuẩn hóa khoảng trắng. Bước đối chiếu định dạng chỉ xử lý cặp dấu nhấn Markdown đơn giản, backtick nội dòng và các kiểu ngoặc kép tương đương. Evidence đã đối chiếu được lưu lại dưới dạng đoạn liên tục nguyên văn từ câu trả lời. `raw_judge_response` giữ phản hồi Judge để kiểm tra lại.
+Judge sao chép đoạn ngắn nhất đủ chứng minh điểm từ `model_answer`. Validator tìm lần lượt đoạn trích chính xác, đoạn khớp sau chuẩn hóa Unicode NFC và khoảng trắng, rồi đoạn khớp theo quy tắc định dạng. Các quy tắc định dạng nhận diện cặp nhấn Markdown và backtick nội dòng, ngoặc kép tương đương, dấu đầu dòng và blockquote có ngữ cảnh rõ ràng, escape Markdown và một số ký hiệu LaTeX tương đương trong công thức nội dòng. Evidence được lấy trực tiếp từ lát cắt liên tục `model_answer[start:end]`. Nếu cùng một cách chuẩn hóa dẫn đến các đoạn nguồn khác nhau, Judge sẽ được yêu cầu xác minh.
 
-`errors.jsonl` phân biệt `invalid_judge_json`, `invalid_judge_schema` và `invalid_judge_evidence` cho Rule Application. `calls[].validation_errors` chứa toàn bộ lỗi evidence của phản hồi đã qua kiểm tra cấu trúc, gồm `issue_id`, `criterion_id`, vị trí từ 0, nội dung và lý do. Vị trí `null` chỉ cả trường evidence, chẳng hạn trường bị thiếu hoặc điểm dương có danh sách rỗng. Lượt sửa nhận lại phản hồi trước, các lỗi và `model_answer`. Runner kiểm tra tiêu chí đã hợp lệ và các đoạn trích hợp lệ được giữ lại trước khi ghi kết quả.
+Khi chưa khớp, validator tìm đoạn liên tục quanh các từ chung ít lặp, kèm biên câu, mệnh đề và dòng. Đoạn evidence tối đa 512 ký tự và 80 token được dò tối đa 192 ứng viên từ tối đa 8 vị trí neo trong đoạn trích, với 12 lần xuất hiện nguồn cho mỗi neo. Chấp nhận tự động cần ít nhất 48 ký tự, 9 từ viết thường và 2 vị trí neo. Chỉ được khác một token, với ít nhất hai từ khớp ở mỗi phía, độ khớp token tối thiểu 0,89 và độ khớp ký tự tối thiểu 0,97. Điểm xếp hạng lấy giá trị nhỏ hơn giữa hai tỷ lệ và phải hơn các ứng viên ở đoạn nguồn khác ít nhất 0,04. Các ngưỡng yêu cầu ngữ cảnh đủ dài để xác định đoạn gốc và giữ chuỗi ngắn hoặc mơ hồ cho Judge kiểm tra.
 
-Protocol hiện tại là `imrs_evidence_v3` cho Rule Application và `cmdrs_scored_review_v1` cho Legal Conclusion và E2E. Version được ghi trong `config.json`, `evaluations.jsonl` và `summary.json`. Dùng lệnh sau để tiếp tục một run Application cùng protocol, cấu hình và tập mẫu. Runner lấy câu trả lời từ checkpoint và chỉ gọi Judge cho các mẫu có generation nhưng còn thiếu evaluation, kể cả mẫu hết retry trước đó.
+Mọi ký tự ngoài token được sửa phải khớp sau chuẩn hóa định dạng. Quy tắc tự động hỗ trợ lỗi dấu theo cụm cố định như `yêu tố` thành `yếu tố`, một chữ cái ASCII bị lặp trong từ dài, hoặc một ký tự khác hệ chữ nằm giữa một từ Latin đủ dài. Cụm phủ định, nghĩa vụ, ngoại lệ, số liệu, điều khoản, toán tử và tên chủ thể được bảo vệ bằng yêu cầu khớp ngữ cảnh và các kiểm tra bổ sung. Lỗi đổi nhiều token, dịch thuật, paraphrase hoặc ghép đoạn rời cần Judge xác minh. Ví dụ `existencia` và `existence` có thể xuất hiện trong gợi ý cho Judge, còn evidence được lưu là đoạn nguyên văn từ nguồn.
+
+`errors.jsonl` phân biệt `invalid_judge_json`, `invalid_judge_schema` và `invalid_judge_evidence`. Validator báo lỗi theo `issue_id`, `criterion_id`, `evidence_index`, nội dung và lý do. Vị trí `null` có thể chỉ cả trường evidence. Lượt sửa nhận phản hồi gốc của lượt trước, danh sách lỗi, tối đa ba gợi ý nguyên văn cho mỗi trích dẫn và `model_answer`. Tiêu chí đã hợp lệ được giữ qua các lượt retry. Với sửa evidence, runner giữ score, explanation và các đoạn đã hợp lệ. Judge có thể đổi điểm ở tiêu chí còn lỗi nếu cung cấp explanation mới theo rubric và evidence vượt qua kiểm tra. Với JSON có ký tự điều khiển chưa escape bên trong chuỗi, validator chỉ escape ký tự đó rồi chạy lại strict JSON, schema và evidence validation đầy đủ.
+
+Protocol hiện tại là `imrs_evidence_v4` cho Rule Application và `cmdrs_scored_review_v1` cho Legal Conclusion và E2E. Version được ghi trong `config.json`, `evaluations.jsonl` và `summary.json`. Phản hồi cuối của Judge lưu trong `raw_judge_response`. Các phản hồi bị từ chối nằm trong metadata của lượt gọi và `errors.jsonl`. Kết quả đã kiểm tra và ghép nằm trong `issues_evaluation`. `evidence_recovery` ghi cách phục hồi, vị trí nguồn theo chỉ số ký tự bắt đầu từ 0, SHA-256 của phản hồi và thứ tự lượt kiểm tra. Resume replay các phản hồi theo thứ tự để kiểm tra lại kết quả đã lưu.
+
+Trong `summary.json`, mỗi mẫu có điểm thuộc một nhóm recovery theo thứ tự ưu tiên Judge retry, fuzzy, định dạng, Unicode và khoảng trắng, sửa cú pháp JSON, rồi không cần recovery. Số sự kiện evidence cho biết số lượt khôi phục đoạn trích theo phương pháp, với khả năng một mẫu có nhiều sự kiện. Số phản hồi JSON tính theo lượt gọi. Mẫu còn lỗi evidence nằm trong lỗi kỹ thuật và nằm ngoài `scored_count`.
+
+Dùng lệnh sau để tiếp tục một run Application cùng protocol, cấu hình và tập mẫu. Runner lấy câu trả lời từ checkpoint và chỉ gọi Judge cho các mẫu có generation nhưng còn thiếu evaluation, kể cả mẫu hết retry trước đó.
 
 ```bash
 RESUME=1 RUN_ID='<run-id>' bash scripts/evaluate.sh application
@@ -197,7 +205,7 @@ RESUME=1 RUN_ID='<run-id>' bash scripts/evaluate.sh application
 Để chấm theo protocol mới từ run cũ, tạo run `judge-only` với `RUN_ID` mới và dùng `generations.jsonl` đã lưu cùng dataset cũ. Mọi generation hợp lệ được chọn sẽ được chấm theo protocol hiện tại trong thư mục riêng. Để resume run `judge-only`, truyền lại `MODE`, `GENERATION_JSONL` và `RUN_ID` như cũ, rồi thêm `RESUME=1`.
 
 ```bash
-MODE=judge-only RUN_ID=application-v3 \
+MODE=judge-only RUN_ID=application-v4 \
   GENERATION_JSONL='/path/to/old-run/generations.jsonl' \
   bash scripts/evaluate.sh application
 ```

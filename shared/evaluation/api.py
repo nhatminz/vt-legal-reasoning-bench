@@ -265,6 +265,8 @@ class EvaluationClient:
                 except JudgeValidationError as exc:
                     kind, message = exc.kind, str(exc)
                     errors = redact_json(exc.errors, self.keys)
+                    if exc.recovery is not None:
+                        call["validation_recovery"] = redact_json(exc.recovery, self.keys)
                 except (ValueError, RecursionError) as exc:
                     kind, message = "invalid_judge_json", str(exc)
 

@@ -11,6 +11,7 @@ class JudgeProtocol:
     messages: Callable
     parse: Callable
     repair_parser: Callable | None = None
+    replay: Callable | None = None
 
 
 async def evaluate_sample(sample, journal, client: EvaluationClient, protocol: JudgeProtocol) -> None:

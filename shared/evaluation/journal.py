@@ -137,7 +137,7 @@ class JudgeJournal:
     """One writer for generation and Judge checkpoints, including worker-process runs."""
 
     def __init__(self, config, samples, snapshot: dict, source: GenerationSource | None, logger, *,
-                 parse_evaluation, score_field: str, main_score: str, category_of=None):
+                 parse_evaluation, score_field: str, main_score: str, category_of=None, replay_evaluation=None):
         self.config = config
         self.path = config.run_dir
         self.samples = samples
@@ -146,6 +146,7 @@ class JudgeJournal:
         self.source = source
         self.logger = logger
         self.parse_evaluation = parse_evaluation
+        self.replay_evaluation = replay_evaluation
         self.score_field = score_field
         self.main_score = main_score
         self.category_of = category_of or (lambda sample: sample.identity["category"])
@@ -195,7 +196,9 @@ class JudgeJournal:
                     or not isinstance(row.get("raw_judge_response"), str)
                     or not isinstance(metadata, dict) or not isinstance(metadata.get("calls"), list)):
                 raise ValueError(f"Invalid evaluation checkpoint for {name!r}")
-            parsed = self.parse_evaluation(self.samples[name], generation["raw_response"], row["raw_judge_response"])
+            arguments = self.samples[name], generation["raw_response"], row["raw_judge_response"]
+            parsed = (self.replay_evaluation(*arguments, metadata["calls"]) if self.replay_evaluation
+                      else self.parse_evaluation(*arguments))
             if any(row.get(key) != value for key, value in parsed.items()):
                 raise ValueError(f"Evaluation score data mismatch for {name!r}")
             self.evaluations[name] = row

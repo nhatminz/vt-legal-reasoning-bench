@@ -295,7 +295,7 @@ def test_imrs_full_partial_resume_and_rejudge(tmp_path):
     assert source.read_bytes() == source_hash
 
 
-def test_targeted_repair_rejects_changes_to_valid_scores_and_quotes(tmp_path):
+def test_targeted_repair_restores_locked_scores_and_quotes_after_invalid_json(tmp_path):
     raw = audited_case(sizes=(2, 1))
     path = tmp_path / "input.jsonl"
     atomic_jsonl(path, [raw])
@@ -313,7 +313,10 @@ def test_targeted_repair_rejects_changes_to_valid_scores_and_quotes(tmp_path):
     unrelated["issues_evaluation"][0]["criterion_scores"][0]["evidence_from_model_answer"] = [
         "Vì vậy, B phải hoàn tất nghĩa vụ thanh toán."
     ]
-    responses = [invalid, "{", unrelated, valid]
+    changed = unrelated["issues_evaluation"][0]["criterion_scores"][1]
+    changed["score"] = 99  # A locked criterion can be restored even if its new score is malformed.
+    unrelated["issues_evaluation"][0]["criterion_scores"][0]["explanation"] = "Sửa lời giải thích ngoài yêu cầu."
+    responses = [invalid, "{", unrelated]
     requests = []
 
     def judge(request):
@@ -325,13 +328,12 @@ def test_targeted_repair_rejects_changes_to_valid_scores_and_quotes(tmp_path):
             repair = payload["repair"]
             if index == 2:
                 assert repair["previous_judge_response"] == "{" and repair["error_type"] == "invalid_judge_json"
+                assert "I1_C1" in {error.get("criterion_id") for error in repair["validation_errors"]}
             else:
                 assert json.loads(repair["previous_judge_response"]) == responses[index - 1]
                 assert repair["error_type"] == "invalid_judge_evidence"
                 errors = repair["validation_errors"]
-                assert {error["criterion_id"] for error in errors} == (
-                    {"I1_C1", "I2_C1"} if index == 1 else {"I1_C1", "I1_C2"}
-                )
+                assert {error["criterion_id"] for error in errors} == {"I1_C1", "I2_C1"}
         else:
             assert "repair" not in payload
         return completion(responses[index])
@@ -342,11 +344,132 @@ def test_targeted_repair_rejects_changes_to_valid_scores_and_quotes(tmp_path):
     saved, _ = read_hashed_jsonl(config.run_dir / "evaluations.jsonl")
     assert saved[0]["issues_evaluation"] == valid["issues_evaluation"]
     assert saved[0]["judge_validation_protocol"] == JUDGE_VALIDATION_PROTOCOL
+    assert json.loads(saved[0]["raw_judge_response"]) == unrelated
+    assert saved[0]["evidence_recovery"]["judge_attempts"] == 3
+    events = saved[0]["evidence_recovery"]["attempts"][-1]["events"]
+    assert {entry["method"] for entry in events} == {"locked_criterion", "judge_repair", "judge_rescore"}
+    assert result["evidence_recovery"]["scored_samples_by_recovery"]["judge_repair"] == 1
     recovered, _ = read_hashed_jsonl(config.run_dir / "errors.jsonl")
     assert recovered[0]["status"] == "recovered"
     assert [call["error_type"] for call in recovered[0]["calls"]] == [
-        "invalid_judge_evidence", "invalid_judge_json", "invalid_judge_evidence"
+        "invalid_judge_evidence", "invalid_judge_json"
     ]
+    blocked = httpx.MockTransport(lambda _: pytest.fail("resume called an endpoint"))
+    resumed = asyncio.run(run(replace(config, resume=True), generator_transport=blocked, judge_transport=blocked))
+    assert resumed["score_complete"] and resumed["application_score"] == result["application_score"]
+    saved[0]["metadata"]["calls"][0]["raw_response"] += " "
+    atomic_jsonl(config.run_dir / "evaluations.jsonl", saved)
+    with pytest.raises(ValueError, match="Evaluation score data mismatch"):
+        asyncio.run(run(replace(config, resume=True), generator_transport=blocked, judge_transport=blocked))
+
+
+def test_partial_repairs_lock_new_evidence_across_later_attempts():
+    from legal_application.scoring import repair_parser
+
+    raw = audited_case(sizes=(2,))
+    answer = "B thừa nhận khoản nợ. Khoản vay đến hạn. B phải trả tiền. Tòa đã giải thích đủ điều kiện."
+    parser = repair_parser(rubric_sample(raw, 0), answer)
+    labels = rubric_labels(raw, [[2, 1]])
+    first, second = labels["issues_evaluation"][0]["criterion_scores"]
+    first["evidence_from_model_answer"] = [QUOTE, "Khoản vay bị sửa", "B chưa đồng ý"]
+    second["evidence_from_model_answer"] = ["Câu không có thật"]
+    for invalid in (labels, None):
+        with pytest.raises(LabelError):
+            parser(json.dumps(invalid))
+    first["evidence_from_model_answer"] = [QUOTE, "Khoản vay đến hạn.", "B chưa đồng ý"]
+    with pytest.raises(LabelError):
+        parser(json.dumps(labels))
+    first["evidence_from_model_answer"] = ["B phải trả tiền."]
+    second["evidence_from_model_answer"] = ["Tòa đã giải thích đủ điều kiện."]
+    result = parser(json.dumps(labels))
+    first, second = result["issues_evaluation"][0]["criterion_scores"]
+    assert first["evidence_from_model_answer"] == [QUOTE, "Khoản vay đến hạn.", "B phải trả tiền."]
+    assert second["evidence_from_model_answer"] == ["Tòa đã giải thích đủ điều kiện."]
+    assert result["score_components"]["application_score"] == 0.75
+
+
+def test_judge_selects_verbatim_candidate_when_paraphrase_needs_repair(tmp_path):
+    raw = audited_case()
+    answer = 'hai bên "không có giá trị pháp lý"'
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [raw])
+    config = load_config({"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "runs"),
+                          "RUN_ID": "candidate", "JUDGE_JSON_RETRIES": "1", "RETRY_BACKOFF_SECONDS": "0",
+                          "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_CONTEXT_WINDOW": "262144"})
+    labels = rubric_labels(raw, [[1]])
+    item = labels["issues_evaluation"][0]["criterion_scores"][0]
+    explanation = item["explanation"]
+    seen = []
+
+    def judge(request):
+        messages = json.loads(request.content)["messages"]
+        payload = json.loads(messages[1]["content"])
+        seen.append(payload)
+        if "repair" not in payload:
+            item["evidence_from_model_answer"] = ["hai bên đã được hiểu là không có giá trị pháp lý", REFERENCE]
+        else:
+            paraphrase, reference = payload["repair"]["validation_errors"]
+            suggestion, = paraphrase["candidate_excerpts"]
+            assert suggestion["recovered_evidence"] == answer[suggestion["start"]:suggestion["end"]] == answer
+            assert "candidate_excerpts" not in reference
+            assert "là gợi ý" in messages[0]["content"]
+            item["evidence_from_model_answer"] = [answer]
+            item["explanation"] = "Lời giải thích mới ngoài phạm vi sửa evidence."
+        return completion(labels)
+
+    result = asyncio.run(run(config, generator_transport=httpx.MockTransport(lambda _: completion(answer)),
+                             judge_transport=httpx.MockTransport(judge)))
+    assert len(seen) == 2 and result["application_score"] == 0.5
+    saved, _ = read_hashed_jsonl(config.run_dir / "evaluations.jsonl")
+    repaired, = saved[0]["issues_evaluation"][0]["criterion_scores"]
+    assert repaired["explanation"] == explanation
+    assert repaired["evidence_from_model_answer"] == [answer]
+
+
+def test_json_control_character_recovery_and_fuzzy_evidence_without_extra_api_calls(tmp_path):
+    raw = audited_case()
+    answer = "Khi xem xét từng yêu tố trong hồ sơ, hội đồng phân tích đầy đủ tình tiết đã nêu.\nKết thúc."
+    quote = answer.replace("yêu tố", "yếu tố")
+    labels = rubric_labels(raw, [[2]])
+    criterion = labels["issues_evaluation"][0]["criterion_scores"][0]
+    criterion["evidence_from_model_answer"] = [quote]
+    malformed = json.dumps(labels, ensure_ascii=False).replace(r"\n", "\n")
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [raw])
+    config = load_config({"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "runs"),
+                          "RUN_ID": "local-recovery", "JUDGE_JSON_RETRIES": "0", "API_MAX_RETRIES": "0",
+                          "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_CONTEXT_WINDOW": "262144"})
+    result = asyncio.run(run(config, generator_transport=httpx.MockTransport(lambda _: completion(answer)),
+                             judge_transport=httpx.MockTransport(lambda _: completion(malformed))))
+    assert result["api_calls_by_stage"] == {"generation": 1, "evaluation": 1}
+    assert result["application_score"] == 1 and result["score_complete"]
+    stats = result["evidence_recovery"]
+    assert stats["scored_samples_by_recovery"]["fuzzy_alignment"] == 1
+    assert stats["judge_responses_with_json_syntax_repair"] == 1
+    saved, _ = read_hashed_jsonl(config.run_dir / "evaluations.jsonl")
+    assert saved[0]["raw_judge_response"] == malformed
+    attempt, = saved[0]["evidence_recovery"]["attempts"]
+    event, = attempt["events"]
+    assert malformed[attempt["json_control_offsets"][0]] == "\n"
+    assert event["method"] == "fuzzy_alignment" and not event["judge_retry_required"]
+    assert event["evidence"] == quote
+    assert event["recovered_evidence"] == answer[event["start"]:event["end"]] == answer
+    stored, = saved[0]["issues_evaluation"][0]["criterion_scores"]
+    assert stored == {**criterion, "evidence_from_model_answer": [answer]}
+    blocked = httpx.MockTransport(lambda _: pytest.fail("resume called an endpoint"))
+    assert asyncio.run(run(replace(config, resume=True), generator_transport=blocked, judge_transport=blocked))[
+        "application_score"
+    ] == 1
+
+
+@pytest.mark.parametrize("raw", [
+    '{"a":"line\nbreak","a":1}', '{"a":"line\nbreak","b":NaN}', '{"a":"line\nbreak","b":Infinity}',
+    '{"a":"line\nbreak"', '{"a":"line\nbreak","b":"invalid\\q"}', '{"a":"line\\\nbreak"}',
+])
+def test_json_recovery_rejects_unsupported_malformed_content(raw):
+    with pytest.raises(LabelError) as failure:
+        parse_evaluation(rubric_sample(audited_case(), 0), ANSWER, raw)
+    assert failure.value.kind == "invalid_judge_json"
 
 
 def test_retry_errors_and_exhaustion_resume_without_regenerating(tmp_path):
@@ -385,6 +508,9 @@ def test_retry_errors_and_exhaustion_resume_without_regenerating(tmp_path):
                              judge_transport=httpx.MockTransport(judge)))
     assert len(attempts) == 6 and result["score_denominator"] == 1 and result["failed_count"] == 1
     assert result["application_score"] == 1
+    assert result["evidence_recovery"]["samples_with_unresolved_evidence"] == 1
+    assert result["evidence_recovery"]["judge_responses_with_invalid_json"] == 1
+    assert result["technical_failure_count"] == 1
     errors, _ = read_hashed_jsonl(config.run_dir / "errors.jsonl")
     assert errors[0]["error_type"] == "invalid_judge_evidence"
     assert [call["error_type"] for call in errors[0]["calls"]] == kinds
@@ -423,7 +549,7 @@ def test_judge_only_imports_legacy_generations_without_mixing_protocols(tmp_path
     snapshot_path = config.run_dir / "config.json"
     generation_path = config.run_dir / "generations.jsonl"
     snapshot = json.loads(snapshot_path.read_bytes())
-    snapshot["identity"].pop("judge_validation_protocol")
+    snapshot["identity"]["judge_validation_protocol"] = "imrs_evidence_v3"
     snapshot["identity"]["retry_policy"]["judge_json_retries"] = 2
     snapshot["run_fingerprint"] = canonical_hash(snapshot["identity"])
     atomic_json(snapshot_path, snapshot)
@@ -437,7 +563,7 @@ def test_judge_only_imports_legacy_generations_without_mixing_protocols(tmp_path
 
     with pytest.raises(ValueError, match="judge_validation_protocol.*MODE=judge-only"):
         asyncio.run(run(replace(config, resume=True)))
-    imported = replace(config, run_id="v2", mode="judge-only", generator=None, generation_path=generation_path)
+    imported = replace(config, run_id="v4", mode="judge-only", generator=None, generation_path=generation_path)
     result = asyncio.run(run(imported, generator_transport=httpx.MockTransport(lambda _: pytest.fail("generator")),
                              judge_transport=judge))
     assert result["score_complete"] and result["api_calls_by_stage"] == {"generation": 0, "evaluation": 1}
