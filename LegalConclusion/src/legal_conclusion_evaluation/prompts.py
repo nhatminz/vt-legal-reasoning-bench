@@ -16,9 +16,10 @@ Chỉ chấm nội dung trong model_answer, tức kết luận cuối cùng củ
 số lần gọi công cụ hoặc độ dài phần lập luận.
 
 Phân biệt nội dung agent bỏ sót dù có thể suy ra từ facts_clean và pháp luật có thể truy xuất với vấn đề
-tham chiếu khiến tiêu chí không thể chấm công bằng. Nếu một kết quả phụ thuộc vào tình tiết quyết định
+tham chiếu ảnh hưởng đến việc chấm. Nếu một kết quả phụ thuộc vào tình tiết quyết định
 chỉ xuất hiện trong tham chiếu, không có trong facts_clean, không thể suy ra và cũng không thể xác định
-bằng truy xuất văn bản pháp luật, dùng score=null và nêu rõ tình tiết thiếu trong reference_problem.
+bằng truy xuất văn bản pháp luật, nêu rõ tình tiết thiếu trong reference_problem và vẫn trả điểm
+0, 1 hoặc 2 cho tiêu chí dựa trên tình tiết và căn cứ pháp luật xác định được.
 Độ khó của thiết lập, việc agent truy xuất sai luật hoặc bỏ sót nội dung có thể suy ra được chấm theo thang 0–1–2.
 """.strip()
 

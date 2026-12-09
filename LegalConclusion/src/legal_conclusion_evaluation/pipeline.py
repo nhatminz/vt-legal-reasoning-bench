@@ -6,7 +6,7 @@ from shared.evaluation.text_pipeline import run_text
 
 from .data import read_dataset
 from .prompts import generator_messages, judge_protocol, judge_system, prompt_text
-from .scoring import CMDRS_METRIC
+from .scoring import CMDRS_METRIC, JUDGE_VALIDATION_PROTOCOL
 
 
 def load_config(env=None) -> JudgeRunConfig:
@@ -21,5 +21,6 @@ async def run(config: JudgeRunConfig, *, generator_transport=None, judge_transpo
                  "judge": sha256(judge_system().encode("utf-8"))},
         implementation=implementation_hash(Path(__file__).parent),
         metric=CMDRS_METRIC, score_field="sample_score", main_score="conclusion_score",
+        additional_identity={"judge_validation_protocol": JUDGE_VALIDATION_PROTOCOL},
         generator_transport=generator_transport, judge_transport=judge_transport,
     )

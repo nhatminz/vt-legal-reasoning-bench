@@ -15,7 +15,7 @@ from .data import Sample
 from .evidence import EvidenceMatcher
 
 IMRS_METRIC = "imrs_v1"
-JUDGE_VALIDATION_PROTOCOL = "imrs_evidence_v2"
+JUDGE_VALIDATION_PROTOCOL = "imrs_evidence_v3"
 RUBRIC_JUDGE_SCHEMA = load_schema(__package__, "rubric_judge")
 _EVIDENCE = "evidence_from_model_answer"
 
@@ -99,10 +99,10 @@ def _validate_labels(labels: dict, sample: Sample, answer: str) -> tuple[dict, l
         if reference_review and not (reason or "").strip():
             raise LabelError(f"Issue {issue}: reference review requires a reason")
         if reason is not None and (not reason.strip() or status == "scored"):
-            raise LabelError(f"Issue {issue}: review_reason must explain an unscored issue")
+            raise LabelError(f"Issue {issue}: review_reason must explain why the issue needs review")
         scores = row["criterion_scores"]
         ids = [item["criterion_id"] for item in scores]
-        expected_ids = [] if reference_review else planned["criterion_ids"]
+        expected_ids = planned["criterion_ids"]
         if len(ids) != len(set(ids)) or set(ids) != set(expected_ids):
             raise LabelError(f"Issue {issue}: must score every eligible criterion exactly once")
         validated_scores = []
@@ -113,13 +113,14 @@ def _validate_labels(labels: dict, sample: Sample, answer: str) -> tuple[dict, l
                 raise LabelError(f"{item['criterion_id']}: missing explanation")
             validated_scores.append(_check_evidence(item, issue, matcher, evidence_errors))
         validated_rows.append({**row, "criterion_scores": validated_scores})
-        issue_score = sum(item["score"] for item in scores) / (2 * len(expected_ids)) if status == "scored" else None
+        issue_score = sum(item["score"] for item in scores) / (2 * len(expected_ids)) if expected_ids else None
         issue_results.append({"issue_index": issue, "scored_criteria": len(scores), "evaluation_status": status,
                               "application_score": issue_score})
     review = any(row["evaluation_status"] != "scored" for row in issue_results)
     if labels["needs_review"] != review or labels["evaluation_status"] != ("needs_review" if review else "completed"):
         raise LabelError("Judge sample review status is inconsistent with its issue evaluations")
-    application = None if review else mean(row["application_score"] for row in issue_results)
+    issue_scores = [row["application_score"] for row in issue_results if row["application_score"] is not None]
+    application = mean(issue_scores) if issue_scores else None
     components = {"application_score": application,
                   "application_score_10": 10 * application if application is not None else None, "issues": issue_results}
     return {**labels, "issues_evaluation": validated_rows, "score_components": components}, evidence_errors

@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from legal_conclusion_evaluation.pipeline import load_config, run
+from legal_conclusion_evaluation.scoring import JUDGE_VALIDATION_PROTOCOL
 from shared.evaluation.storage import atomic_jsonl, read_hashed_jsonl
 
 
@@ -32,10 +33,10 @@ def completion(text, *, finish="stop", reason="PRIVATE_REASONING"):
                           headers={"x-request-id": "test-response"})
 
 
-def labels(score, *, explanation="Bài làm đã xác định nghĩa vụ."):
+def labels(score, *, explanation="Bài làm đã xác định nghĩa vụ.", reference_problem=None):
     return json.dumps({"criterion_scores": [{
         "criterion_id": "C1", "score": score, "explanation": explanation,
-        "reference_problem": "Tham chiếu thiếu dữ liệu." if score is None else None,
+        "reference_problem": reference_problem,
     }]})
 
 
@@ -92,7 +93,7 @@ def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
         n = case_facts[payload["input"]["facts_clean"]]
         judge_calls.append(n)
         if n == 3:
-            return completion(labels(None))
+            return completion(labels(1, reference_problem="Tham chiếu thiếu dữ liệu."))
         if n == 5 and judge_calls.count(n) == 1:
             return completion("JSON hỏng private-judge-key")
         if n == 5:
@@ -104,9 +105,12 @@ def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
     assert peak == {"generator": 2, "judge": 3}
     assert generator_calls.count(0) == 3 and generator_calls.count(4) == 1 and 6 not in generator_calls
     assert 4 not in judge_calls and judge_calls.count(5) == 2
-    assert summary["conclusion_score"] == pytest.approx(0.625)
-    assert summary["score_denominator"] == 4 and summary["score_coverage"] == pytest.approx(4 / 6)
+    assert summary["conclusion_score"] == 0.6
+    assert summary["score_denominator"] == 5 and summary["score_coverage"] == pytest.approx(5 / 6)
     assert summary["needs_review_count"] == summary["failed_count"] == 1
+    assert summary["needs_review_doc_names"] == ["doc-3"] and summary["unscored_doc_names"] == ["doc-4"]
+    assert summary["by_category"]["Civil"]["score_complete"]
+    assert summary["evaluation_configuration"]["judge_validation_protocol"] == JUDGE_VALIDATION_PROTOCOL
     assert summary["evaluation_metric"] == "cmdrs_v1"
     context_failure, = summary["failures"]
     assert context_failure["error_type"] == "context_overflow"
@@ -129,7 +133,9 @@ def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
     resumed = asyncio.run(run(replace(config, resume=True), generator_transport=httpx.MockTransport(resume_generator),
                               judge_transport=httpx.MockTransport(judge)))
     assert len(used) == 1 and "Vụ việc 4." in used[0]
-    assert resumed["failed_count"] == 0 and resumed["score_denominator"] == 5
+    assert judge_calls.count(3) == 1
+    assert resumed["failed_count"] == 0 and resumed["score_denominator"] == 6
+    assert resumed["score_complete"] and resumed["status"] == "completed_with_needs_review"
     assert len(list(config.run_dir.glob("generations.jsonl.torn-tail.*.bak"))) == 1
 
 

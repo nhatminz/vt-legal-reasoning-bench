@@ -15,7 +15,7 @@ import legal_conclusion_evaluation
 import shared.legal_harness
 from legal_conclusion_evaluation.data import read_dataset
 from legal_conclusion_evaluation.prompts import judge_protocol, judge_system
-from legal_conclusion_evaluation.scoring import CMDRS_METRIC
+from legal_conclusion_evaluation.scoring import CMDRS_METRIC, JUDGE_VALIDATION_PROTOCOL
 from shared.evaluation.api import EvaluationClient, RequestFailure, TOKEN_FIELDS
 from shared.evaluation.context import log_contexts, resolve_contexts
 from shared.evaluation.journal import JudgeJournal, check_expected_count, make_snapshot, read_source
@@ -173,7 +173,9 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
         implementation=implementation_hash(Path(__file__).parent, Path(legal_conclusion_evaluation.__file__).parent,
                                            Path(shared.legal_harness.__file__).parent),
         prompts={"generator": sha256(skill.encode("utf-8")), "judge": sha256(judge_system(True).encode("utf-8"))},
-        schema=protocol.schema, additional_identity=extra_identity,
+        schema=protocol.schema, additional_identity={
+            **extra_identity, "judge_validation_protocol": JUDGE_VALIDATION_PROTOCOL,
+        },
     )
     prepare_run(run_config, protected=(config.corpus_dir,))
     with run_lock(config.run_dir / ".run.lock"), run_log(config.run_dir / "run.log", "e2e") as logger:

@@ -188,16 +188,16 @@ Judge sao chép đoạn ngắn nhất đủ chứng minh điểm từ `model_ans
 
 `errors.jsonl` phân biệt `invalid_judge_json`, `invalid_judge_schema` và `invalid_judge_evidence` cho Rule Application. `calls[].validation_errors` chứa toàn bộ lỗi evidence của phản hồi đã qua kiểm tra cấu trúc, gồm `issue_id`, `criterion_id`, vị trí từ 0, nội dung và lý do. Vị trí `null` chỉ cả trường evidence, chẳng hạn trường bị thiếu hoặc điểm dương có danh sách rỗng. Lượt sửa nhận lại phản hồi trước, các lỗi và `model_answer`. Runner kiểm tra tiêu chí đã hợp lệ và các đoạn trích hợp lệ được giữ lại trước khi ghi kết quả.
 
-Kết quả Rule Application mới mang version `imrs_evidence_v2` trong `config.json`, `evaluations.jsonl` và `summary.json`. Dùng lệnh sau để tiếp tục một run v2 với cùng cấu hình và tập mẫu. Runner lấy câu trả lời từ checkpoint và chỉ gọi Judge cho các mẫu có generation nhưng còn thiếu evaluation, kể cả mẫu hết retry trước đó.
+Protocol hiện tại là `imrs_evidence_v3` cho Rule Application và `cmdrs_scored_review_v1` cho Legal Conclusion và E2E. Version được ghi trong `config.json`, `evaluations.jsonl` và `summary.json`. Dùng lệnh sau để tiếp tục một run Application cùng protocol, cấu hình và tập mẫu. Runner lấy câu trả lời từ checkpoint và chỉ gọi Judge cho các mẫu có generation nhưng còn thiếu evaluation, kể cả mẫu hết retry trước đó.
 
 ```bash
-RESUME=1 RUN_ID='<run-v2>' bash scripts/evaluate.sh application
+RESUME=1 RUN_ID='<run-id>' bash scripts/evaluate.sh application
 ```
 
-Để chấm theo protocol mới từ run cũ, tạo run `judge-only` và dùng `generations.jsonl` đã lưu cùng dataset cũ. Mọi generation hợp lệ được chọn sẽ được chấm theo v2 trong thư mục riêng. Để resume run `judge-only`, truyền lại `MODE`, `GENERATION_JSONL` và `RUN_ID` như cũ, rồi thêm `RESUME=1`.
+Để chấm theo protocol mới từ run cũ, tạo run `judge-only` với `RUN_ID` mới và dùng `generations.jsonl` đã lưu cùng dataset cũ. Mọi generation hợp lệ được chọn sẽ được chấm theo protocol hiện tại trong thư mục riêng. Để resume run `judge-only`, truyền lại `MODE`, `GENERATION_JSONL` và `RUN_ID` như cũ, rồi thêm `RESUME=1`.
 
 ```bash
-MODE=judge-only RUN_ID=application-v2 \
+MODE=judge-only RUN_ID=application-v3 \
   GENERATION_JSONL='/path/to/old-run/generations.jsonl' \
   bash scripts/evaluate.sh application
 ```
@@ -205,9 +205,9 @@ MODE=judge-only RUN_ID=application-v2 \
 ## Điểm và artifacts
 
 - **Issue Spotting.** `issue_score` là trung bình theo sample của \(2TP / (2TP + FP + FN)\). Summary còn có macro precision, macro recall, exact match và breakdown theo category, độ khó (`muc_do`), số đáp án đúng và loại câu hỏi.
-- **IMRS.** Điểm issue bằng tổng điểm criterion chia cho hai lần số criterion. Điểm case bằng trung bình điểm issue. `application_score` là trung bình các case hợp lệ. `reference_verdict` giúp Judge đối chiếu. Case có issue cần review hoặc rubric rỗng giữ lại điểm từng issue đã chấm và được đánh dấu `needs_review`.
-- **CMDRS.** Điểm case bằng tổng điểm criterion chia cho hai lần số criterion. Criterion dùng 0, 1, 2, hoặc `null` kèm `reference_problem` khi tham chiếu không thể chấm công bằng. `conclusion_score` là trung bình các case hợp lệ. `e2e_score` là alias của cùng số điểm.
-- **Coverage.** `score_denominator` là số case có điểm và `score_coverage` là tỷ lệ trên tập đã chọn. `score_complete` phản ánh tập đã chọn, kể cả khi chạy một subset. `score_partial` đánh dấu khi có điểm hợp lệ và còn case chưa chấm được. Điểm tổng hợp là `null` khi mẫu số bằng 0.
+- **IMRS.** Điểm issue bằng tổng điểm criterion chia cho hai lần số criterion. `reference_verdict` giúp Judge đối chiếu. Judge vẫn chấm đủ tiêu chí ở issue có `needs_review` và ghi lý do trong `review_reason`. Điểm case bằng trung bình các issue có tiêu chí. Nếu toàn bộ issue có rubric rỗng, điểm case là `null` và case được đánh dấu `needs_review`. `application_score` là trung bình các case có điểm.
+- **CMDRS.** Điểm case bằng tổng điểm criterion chia cho hai lần số criterion. Judge luôn cho 0, 1 hoặc 2 cho mỗi criterion và ghi `reference_problem` khi tham chiếu cần xem lại. `conclusion_score` là trung bình các case có điểm. `e2e_score` là alias của cùng số điểm.
+- **Coverage.** `score_denominator` là số case có điểm và `score_coverage` là tỷ lệ trên tập đã chọn. Case có điểm và được đánh dấu `needs_review` được tính vào cả `scored_count` và `needs_review_count`. `score_complete` có thể là `true` với trạng thái `completed_with_needs_review` khi toàn bộ case đã có điểm. `score_partial` đánh dấu khi có điểm hợp lệ và còn case chưa chấm được. Điểm tổng hợp là `null` khi mẫu số bằng 0.
 
 Run được lưu tại `$BENCHMARK_ROOT/<task>/outputs/$RUN_ID/` hoặc `$BENCHMARK_ROOT/e2e/outputs/$E2E_STRATEGY/$RUN_ID/`. Các artifacts chính gồm `config.json` cho provenance, `generations.jsonl` cho response của model, `evaluations.jsonl` cho kết quả từng case, `errors.jsonl` cho lỗi và retry, `summary.json` cho điểm và coverage, và `run.log` cho tiến độ. E2E bổ sung `conversations/` và `workspaces/`, cùng telemetry về công cụ, steps, token usage, latency và lỗi theo giai đoạn.
 

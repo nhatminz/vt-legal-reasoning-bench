@@ -10,6 +10,7 @@ from shared.evaluation.schema import load_schema, require_text
 from shared.evaluation.storage import strict_json
 
 CMDRS_METRIC = "cmdrs_v1"
+JUDGE_VALIDATION_PROTOCOL = "cmdrs_scored_review_v1"
 
 
 @lru_cache
@@ -37,10 +38,10 @@ def parse_scores(raw: str, criteria: list[dict]) -> list[dict]:
         criterion_id, score = row["criterion_id"], row["score"]
         require_text(row["explanation"], f"{criterion_id}.explanation")
         problem = row["reference_problem"]
-        if score is None:
-            require_text(problem, f"{criterion_id}.reference_problem for a null score")
-        elif type(score) is not int or problem is not None:
-            raise ValueError(f"{criterion_id} requires integer score 0–2 and null reference_problem")
+        if type(score) is not int:
+            raise ValueError(f"{criterion_id} requires integer score 0–2")
+        if problem is not None:
+            require_text(problem, f"{criterion_id}.reference_problem")
     return rows
 
 
@@ -48,13 +49,11 @@ def score_components(criteria_scores: list[dict]) -> dict:
     count = len(criteria_scores)
     if not count:
         raise ValueError("Scoring requires at least one criterion")
-    scores = [row["score"] for row in criteria_scores]
-    has_reference_problem = None in scores
-    earned = None if has_reference_problem else sum(scores)
-    sample_score = None if earned is None else earned / (2 * count)
+    earned = sum(row["score"] for row in criteria_scores)
+    sample_score = earned / (2 * count)
     return {
         "criterion_count": count, "max_points": 2 * count, "earned_points": earned,
-        "sample_score": sample_score, "sample_score_10": None if sample_score is None else sample_score * 10,
+        "sample_score": sample_score, "sample_score_10": sample_score * 10,
     }
 
 
@@ -71,4 +70,4 @@ def parse_evaluation(sample, answer: str, raw: str) -> dict:
     scores = parse_scores(raw, sample.criteria)
     components = score_components(scores)
     return {"criterion_scores": scores, "score_components": components,
-            "needs_review": components["sample_score"] is None}
+            "needs_review": any(row["reference_problem"] is not None for row in scores)}

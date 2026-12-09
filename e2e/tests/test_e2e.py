@@ -209,7 +209,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         assert payload["input"]["rules"][0]["context_text"] == f"{GOLD}_rule"
         is_review = "review" in payload["input"]["facts_clean"]
         value = {"criterion_scores": [{
-            "criterion_id": "C1", "score": None if is_review else 2, "explanation": "Giải thích theo rubric.",
+            "criterion_id": "C1", "score": 1 if is_review else 2, "explanation": "Giải thích theo rubric.",
             "reference_problem": "Tình tiết quyết định không có trong facts_clean." if is_review else None,
         }]}
         return httpx.Response(200, json=completion(json.dumps(value, ensure_ascii=False)))
@@ -232,9 +232,13 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         assert free_snapshot["judge"]["context_window"] == 262144
         assert free_snapshot["prompt_sha256"]["judge"] == irac_snapshot["prompt_sha256"]["judge"]
         assert free_snapshot["selected_ids"] == [row["doc_name"] for row in records]
-        assert all(view["e2e_score"] == view["conclusion_score"] == 1 for view in (summary, irac_summary))
-        assert summary["score_denominator"] == 1 and summary["score_coverage"] == 1 / 3
-        assert summary["failed_count"] == summary["needs_review_count"] == 1
+        for view in (summary, irac_summary):
+            assert view["e2e_score"] == view["conclusion_score"] == 0.75
+            assert view["score_denominator"] == 2 and view["score_coverage"] == 2 / 3
+            assert view["failed_count"] == view["needs_review_count"] == 1
+            assert view["needs_review_doc_names"] == ["record-review"]
+            assert view["unscored_doc_names"] == ["record-budget"]
+            assert view["counts"]["evaluated"] == 2 and view["counts"]["pending"] == 0
         assert summary["harness"]["tool_counts"]["search_legal_rules"] == 2
         assert summary["harness"]["tool_counts"]["submit_rules"] == 2  # Rejected requests, never dispatched.
         assert summary["harness"]["output_budget_failures"] == 1
@@ -281,7 +285,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_start_workers", forbidden)
     monkeypatch.setattr(CorpusSnapshot, "inspect", forbidden)
     result = asyncio.run(pipeline.run(rejudge, judge_transport=httpx.MockTransport(judge)))
-    assert result["e2e_score"] == 1 and result["api_calls_by_stage"] == {"generation": 0, "evaluation": 2}
+    assert result["e2e_score"] == 0.75 and result["api_calls_by_stage"] == {"generation": 0, "evaluation": 2}
     assert result["missing_generation_doc_names"] == ["record-budget"]
     assert source.read_bytes() == source_before and sealed.read_bytes() == sealed_before
     wrong_strategy = replace(rejudge, strategy="irac")

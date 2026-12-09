@@ -148,20 +148,42 @@ def test_imrs_requires_explanation_and_rejects_outcome_labels():
         score_rubric_labels(labels, sample, ANSWER)
 
 
-def test_imrs_can_report_unusable_reference_without_recording_zero():
+def test_imrs_review_still_requires_scores_and_evidence():
     raw = audited_case(sizes=(2, 1))
     rubric = rubric_sample(raw, 0)
     labels = rubric_labels(raw, [[2, 1], [2]])
     issue = labels["issues_evaluation"][1]
-    issue.update(evaluation_status="needs_review", criterion_scores=[])
+    issue["evaluation_status"] = "needs_review"
     labels.update(evaluation_status="needs_review", needs_review=True)
     with pytest.raises(LabelError, match="requires a reason"):
         score_rubric_labels(labels, rubric, ANSWER)
     issue["review_reason"] = "Quy định được cung cấp mâu thuẫn với căn cứ của tiêu chí."
+    scores = issue["criterion_scores"]
+    issue["criterion_scores"] = []
+    with pytest.raises(LabelError, match="must score every eligible criterion"):
+        score_rubric_labels(labels, rubric, ANSWER)
+    issue["criterion_scores"] = scores
+    scores[0]["evidence_from_model_answer"] = []
+    with pytest.raises(LabelError, match="requires at least one excerpt"):
+        score_rubric_labels(labels, rubric, ANSWER)
+    scores[0]["evidence_from_model_answer"] = [QUOTE]
     result = score_rubric_labels(labels, rubric, ANSWER)
-    assert result["application_score"] is result["application_score_10"] is None
-    assert [i["application_score"] for i in result["issues"]] == [0.75, None]
+    assert result["application_score"] == 0.875 and result["application_score_10"] == 8.75
+    assert [i["application_score"] for i in result["issues"]] == [0.75, 1]
     assert result["issues"][1]["evaluation_status"] == "needs_review"
+
+
+@pytest.mark.parametrize(("sizes", "scores", "issue_scores", "sample_score"), [
+    ((1, 0), [[1], []], [0.5, None], 0.5),
+    ((1, 0), [[0], []], [0, None], 0),
+    ((0,), [[]], [None], None),
+])
+def test_imrs_review_averages_only_issues_with_rubric_criteria(sizes, scores, issue_scores, sample_score):
+    raw = audited_case(sizes=sizes)
+    parsed = parse_evaluation(rubric_sample(raw, 0), ANSWER, json.dumps(rubric_labels(raw, scores)))
+    assert parsed["needs_review"]
+    assert parsed["score_components"]["application_score"] == sample_score
+    assert [issue["application_score"] for issue in parsed["score_components"]["issues"]] == issue_scores
 
 
 def completion(content, finish="stop"):
@@ -217,20 +239,23 @@ def test_imrs_full_partial_resume_and_rejudge(tmp_path):
             assert repair["error_type"] == "invalid_judge_evidence"
             assert repair["validation_errors"][0]["criterion_id"] == "I1_C1"
         if name == "review":
-            labels["issues_evaluation"][0].update(evaluation_status="needs_review", criterion_scores=[],
-                                                    review_reason="Thiếu dữ kiện quyết định.")
+            labels["issues_evaluation"][0].update(evaluation_status="needs_review",
+                                                   review_reason="Thiếu dữ kiện quyết định.")
             labels.update(needs_review=True, evaluation_status="needs_review")
         return completion(labels)
 
     summary = asyncio.run(run(config, generator_transport=httpx.MockTransport(generate),
                               judge_transport=httpx.MockTransport(judge)))
-    assert summary["application_score"] == 0.625
-    assert summary["score_denominator"] == 1 and summary["score_coverage"] == 0.25
+    assert summary["application_score"] == 0.8125
+    assert summary["score_denominator"] == 2 and summary["score_coverage"] == 0.5
     assert not summary["score_complete"] and summary["score_partial"]
     assert summary["evaluation_metric"] == IMRS_METRIC
     assert summary["evaluation_configuration"]["judge_validation_protocol"] == JUDGE_VALIDATION_PROTOCOL
     assert summary["failed_count"] == 2 and summary["needs_review_count"] == 1
-    assert summary["by_category"]["Civil"]["application_score"] == 0.625
+    assert summary["by_category"]["Civil"]["application_score"] == 0.8125
+    assert summary["needs_review_doc_names"] == ["review"]
+    assert summary["unscored_doc_names"] == ["judge-failure", "truncated"]
+    assert summary["counts"]["evaluated"] == 2 and summary["counts"]["pending"] == 0
     assert "outcome_accuracy" not in summary
     assert judge_calls == ["first", "first", "review", "judge-failure"]
     assert path.read_bytes() == original
@@ -253,9 +278,10 @@ def test_imrs_full_partial_resume_and_rejudge(tmp_path):
 
     resumed = asyncio.run(run(replace(config, resume=True), generator_transport=httpx.MockTransport(only_truncated),
                               judge_transport=httpx.MockTransport(recovered)))
-    assert resumed["application_score"] == pytest.approx(0.625 / 3)
-    assert resumed["score_denominator"] == 3 and resumed["failed_count"] == 0
-    assert resumed["needs_review_count"] == 1
+    assert resumed["application_score"] == 0.40625
+    assert resumed["score_denominator"] == 4 and resumed["failed_count"] == 0
+    assert resumed["needs_review_count"] == 1 and resumed["score_complete"]
+    assert resumed["status"] == "completed_with_needs_review"
 
     source_hash = source.read_bytes()
     imported = replace(config, mode="judge-only", run_id="rejudge", generation_path=source, generator=None, limit=1)

@@ -300,18 +300,20 @@ class JudgeJournal:
         failures = self._active_failures()
         scores = {name: row["score_components"][self.score_field] for name, row in self.evaluations.items()
                   if row["score_components"][self.score_field] is not None}
+        review_names = {name for name, row in self.evaluations.items() if row["needs_review"]}
 
         def breakdown(names: list[str]) -> dict:
             selected = len(names)
             values = [scores[name] for name in names if name in scores]
             scored = len(values)
-            reviewed = sum(name in self.evaluations and name not in scores for name in names)
+            evaluated = sum(name in self.evaluations for name in names)
+            reviewed = sum(name in review_names for name in names)
             failed = sum(name in failures for name in names)
             score = mean(values) if values else None
             counts = {
                 "selected": selected, "generated": sum(name in self.generations for name in names),
-                "evaluated": scored + reviewed, "scored": scored, "needs_review": reviewed,
-                "failed": failed, "pending": selected - scored - reviewed - failed,
+                "evaluated": evaluated, "scored": scored, "needs_review": reviewed,
+                "failed": failed, "pending": selected - evaluated - failed,
             }
             return {
                 "counts": counts, "selected_count": selected, "scored_count": scored, "needs_review_count": reviewed,
@@ -353,7 +355,7 @@ class JudgeJournal:
             },
             "technical_failure_count": failed_types["technical"], "model_failure_count": failed_types["model"],
             "unscored_doc_names": [name for name in self.samples if name not in scores],
-            "needs_review_doc_names": [name for name in self.samples if name in self.evaluations and name not in scores],
+            "needs_review_doc_names": [name for name in self.samples if name in review_names],
             "failures": [{key: failures[name][key] for key in ("doc_name", "stage", "error", "error_type", "failure_type")}
                          for name in self.samples if name in failures],
             **self._api_totals(),

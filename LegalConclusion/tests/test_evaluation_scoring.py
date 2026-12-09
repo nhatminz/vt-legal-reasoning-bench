@@ -1,9 +1,10 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from legal_conclusion_evaluation.pipeline import load_config
-from legal_conclusion_evaluation.scoring import aggregate, judge_schema, parse_scores, score_components
+from legal_conclusion_evaluation.scoring import aggregate, judge_schema, parse_evaluation, parse_scores, score_components
 
 
 def rubric(*ids):
@@ -31,7 +32,7 @@ def test_semantic_explanations_for_each_score():
 @pytest.mark.parametrize("rows", [
     [grade(score=3)], [grade(score=True)], [grade(score=1.0)],
     [grade("C1")], [grade(), grade()], [],
-    [grade(score=None)], [grade(score=None, problem=" ")], [grade(score=0, problem="Không hợp lệ.")],
+    [grade(score=None)], [grade(score=None, problem="Thiếu tham chiếu.")], [grade(problem=" ")],
     [grade(explanation=" ")], [{key: value for key, value in grade().items() if key != "explanation"}],
 ])
 def test_invalid_scores_explanations_and_ids_are_rejected(rows):
@@ -44,12 +45,17 @@ def test_mapping_keeps_rubric_order():
         parse_scores(encode([grade("C7"), grade("C3")]), rubric("C3", "C7"))
 
 
-def test_null_marks_whole_sample_unscored_and_preserves_full_denominator():
-    rows = [grade(), grade("C7", None, problem="Gold và rubric mâu thuẫn về chủ thể.")]
-    assert parse_scores(encode(rows), rubric("C3", "C7")) == rows
-    assert score_components(rows) == {
-        "criterion_count": 2, "max_points": 4, "earned_points": None, "sample_score": None, "sample_score_10": None,
+def test_reference_problem_flags_review_and_preserves_all_points_and_criteria():
+    rows = [grade(), grade("C7", 1, problem="Gold và rubric mâu thuẫn về chủ thể.")]
+    evaluation = parse_evaluation(SimpleNamespace(criteria=rubric("C3", "C7")), "Bài làm.", encode(rows))
+    assert evaluation["criterion_scores"] == rows
+    assert evaluation["needs_review"]
+    assert evaluation["score_components"] == {
+        "criterion_count": 2, "max_points": 4, "earned_points": 3, "sample_score": 0.75, "sample_score_10": 7.5,
     }
+
+
+def test_aggregate_coverage_includes_zero_scores():
     scores = [score_components([grade()])["sample_score"],
               score_components([grade(score=0)] * 3)["sample_score"]]
     assert aggregate(scores, 3) == {"conclusion_score": 0.5, "conclusion_score_10": 5,
