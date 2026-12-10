@@ -23,7 +23,8 @@ def urlopen_direct(request, timeout):
     return opener.open(request, timeout=timeout)
 
 
-def post_json(url, payload, *, api_key, timeout, max_retries, backoff, validate, keys=(), context_window=None):
+def post_json(url, payload, *, api_key, timeout, max_retries, backoff, validate, keys=(), context_window=None,
+              on_request=None):
     keys = (*keys, api_key)
     calls = []
     transient_retries = 0
@@ -39,6 +40,8 @@ def post_json(url, payload, *, api_key, timeout, max_retries, backoff, validate,
         if "max_tokens" in payload:
             call["max_tokens"] = payload["max_tokens"]
         calls.append(call)
+        if on_request is not None:
+            on_request(payload, call)
         started = time.monotonic()
         retry_after = None
         text = None

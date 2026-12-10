@@ -12,6 +12,7 @@ from importlib.util import find_spec
 from shared.evaluation.storage import canonical_hash
 
 from .chat import ChatClient
+from .context_management import CONTEXT_PROTOCOL, input_capacity
 from .manager import CorpusManager
 
 _worker_database = None
@@ -22,6 +23,14 @@ _worker_options = None
 
 def agent_identity(config, corpus, run, tools) -> dict:
     model = config.served_embedding_model(corpus.manifest["embedding_model"])
+    if config.context_window is not None:
+        budgets = {"GENERATOR_MAX_OUTPUT_TOKENS": run.generator.max_output_tokens,
+                   "CHUNK_SCORE_MAX_TOKENS": config.chunk_score_max_tokens,
+                   "COMPACTION_MAX_TOKENS": config.compaction_max_tokens}
+        for name, value in budgets.items():
+            if input_capacity(config.context_window, value) < 512:
+                raise ValueError(f"{name}={value} leaves less than 512 prompt tokens after the context margin "
+                                 f"(GENERATOR_CONTEXT_WINDOW={config.context_window})")
     return {
         "corpus": {"snapshot_sha256": canonical_hash(corpus.hashes), "file_sha256": corpus.hashes,
                    "version": corpus.manifest["version"], "embedding_model": corpus.manifest["embedding_model"]},
@@ -30,6 +39,9 @@ def agent_identity(config, corpus, run, tools) -> dict:
         "agent_resources": {"workers": config.workers, "search_threads": config.search_threads,
                             "generator_concurrency": run.generator.concurrency, "batch_size": run.batch_size,
                             "max_steps": config.max_steps, "context_window": config.context_window,
+                            "context_protocol": CONTEXT_PROTOCOL, "chunk_score_max_tokens": config.chunk_score_max_tokens,
+                            "compaction_max_tokens": config.compaction_max_tokens,
+                            "save_trajectories": config.save_trajectories,
                             "reasoning_field": config.reasoning_field, "save_reasoning_content": config.save_reasoning},
     }
 
@@ -42,8 +54,8 @@ def _init_worker(database, client_options, task, task_options) -> None:
     _worker_options = task_options
 
 
-def run_worker(prompt: str) -> dict:
-    return _worker_task(prompt, _worker_database, _worker_client, **_worker_options)
+def run_worker(prompt: str, sample_id: str) -> dict:
+    return _worker_task(prompt, _worker_database, _worker_client, sample_id=sample_id, **_worker_options)
 
 
 def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, skill: str,
@@ -66,6 +78,9 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
     }
     task_options = {"skill": skill, "workspace_root": run.run_dir / "workspaces", "max_steps": config.max_steps,
                     "context_window": config.context_window, "save_reasoning": config.save_reasoning,
+                    "score_max_tokens": config.chunk_score_max_tokens,
+                    "compaction_max_tokens": config.compaction_max_tokens,
+                    "trajectory_root": run.run_dir / "trajectories" if config.save_trajectories else None,
                     "verbosity": config.verbosity}
     return stack.enter_context(ProcessPoolExecutor(
         max_workers=worker_count, mp_context=context, initializer=_init_worker,

@@ -17,6 +17,7 @@ from shared.evaluation.storage import (
 from shared.evaluation.workflow import bounded_map, run_log
 from shared.legal_harness.chat import TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
+from shared.legal_harness.session import CONTEXT_COUNTERS
 from shared.legal_harness.workers import agent_identity, run_worker, start_agent_workers
 
 from .agent import run_task, system_prompt
@@ -25,7 +26,9 @@ from .data import Sample, read_dataset, read_records, record_id
 from .results import EVALUATION_METRIC, aggregate, update_result_scores
 
 RESULTS = "rule_recall_results.jsonl"
-_TECHNICAL_STATUSES = {"llm_error", "context_overflow", "runtime_error", "error", "no_finish_reason"}
+_TECHNICAL_STATUSES = {
+    "llm_error", "context_overflow", "context_error", "auxiliary_error", "runtime_error", "error", "no_finish_reason",
+}
 
 
 def _technical_failure(result: dict) -> bool:
@@ -45,12 +48,12 @@ def _read_saved_results(path: Path) -> tuple[dict[str, dict], str]:
             metrics = row.get("metrics")
             if not isinstance(metrics, dict) or any(
                 type(metrics[key]) is not int or metrics[key] < 0
-                for key in ("tool_calls", "work_calls", "retrieval_calls") if key in metrics
+                for key in ("tool_calls", "work_calls", "retrieval_calls", *CONTEXT_COUNTERS) if key in metrics
             ):
                 raise ValueError("metrics must be an object with valid tool counts")
             if not {"submitted_rule_ids", "expected_answer"} <= row.keys():
                 raise ValueError("results require submitted_rule_ids and expected_answer")
-            for key in ("conversation", "trace", "result_sha256", "run_fingerprint"):
+            for key in ("conversation", "trace", "trajectory", "result_sha256", "run_fingerprint"):
                 row.pop(key, None)
             results[identifier] = update_result_scores({**row, "id": identifier})
         except ValueError as exc:
@@ -86,6 +89,7 @@ def _summary(config, results, categories, input_count, snapshot, status) -> dict
         "score_denominator": scored, "score_coverage": scored / selected if selected else 0.0,
         "score_complete": complete, "score_partial": 0 < scored and not complete,
         "rule_recall_score": aggregate_scores.get("macro_f1"), "by_category": by_category,
+        "harness": {key: sum(row["metrics"].get(key, 0) for row in ordered) for key in CONTEXT_COUNTERS},
     }
     atomic_json(config.run_dir / "summary.json", summary)
     return summary
@@ -139,7 +143,8 @@ async def _execute(config, samples, results, agent, skill, fingerprint, summariz
     if not pending:
         return
     worker_count = min(config.workers, config.generator.concurrency, config.batch_size, len(pending))
-    for name in ("workspaces", "conversations"):
+    folders = ("workspaces", "conversations", "trajectories") if config.save_trajectories else ("workspaces", "conversations")
+    for name in folders:
         folder = config.run_dir / name
         if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
             raise ValueError(f"Invalid Rule Recall output directory: {folder}")
@@ -151,7 +156,7 @@ async def _execute(config, samples, results, agent, skill, fingerprint, summariz
                                        desc="Rule Recall", unit="case", dynamic_ncols=True, disable=None))
 
         async def evaluate(sample):
-            attempt = await asyncio.wrap_future(pool.submit(run_worker, sample.prompt))
+            attempt = await asyncio.wrap_future(pool.submit(run_worker, sample.prompt, sample.id))
             _save_attempt(config, sample, attempt, results, fingerprint)
             result = results[sample.id]
             logger.info("Case id=%r status=%s f1=%s tools=%d", sample.id, result["status"],

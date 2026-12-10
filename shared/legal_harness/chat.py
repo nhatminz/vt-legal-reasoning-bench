@@ -105,15 +105,19 @@ class ChatClient:
         self.reasoning_field = reasoning_field
         self.redaction_keys = (*redaction_keys, api_key)
 
-    def complete(self, messages, *, tools=TOOLS):
+    def wire_messages(self, messages):
         wire_messages = []
         for message in messages:
             wire = {key: value for key, value in message.items() if key != "reasoning_content"}
             if message["role"] == "assistant" and self.reasoning_field != "omit":
                 wire[self.reasoning_field] = message.get("reasoning_content", "")
             wire_messages.append(wire)
-        payload = {"model": self.model, "messages": wire_messages,
-                   "max_tokens": output_token_budget(self.max_tokens, self.context_window),
+        return wire_messages
+
+    def complete(self, messages, *, tools=TOOLS, max_tokens=None, on_request=None):
+        budget = self.max_tokens if max_tokens is None else max_tokens
+        payload = {"model": self.model, "messages": self.wire_messages(messages),
+                   "max_tokens": output_token_budget(budget, self.context_window),
                    "stream": False, **self.extra_body}
         if tools:
             payload.update(tools=tools, tool_choice="auto")
@@ -132,4 +136,5 @@ class ChatClient:
             return assistant
 
         return post_json(self.url, payload, api_key=self.api_key, timeout=self.timeout, max_retries=self.max_retries,
-                         backoff=self.backoff, validate=validate, keys=self.redaction_keys, context_window=self.context_window)
+                         backoff=self.backoff, validate=validate, keys=self.redaction_keys,
+                         context_window=self.context_window, on_request=on_request)

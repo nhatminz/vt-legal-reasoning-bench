@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 
 from shared.evaluation.config import api_base_url, api_key, flag, integer, seconds
 
+from .context_management import DEFAULT_AUXILIARY_TOKENS
+
 DEFAULT_WORKERS = 100
 DEFAULT_MAX_STEPS = 64
 DEFAULT_EMBEDDING_URL = "http://172.29.131.136:8000/v1"
@@ -23,6 +25,9 @@ class AgentSettings:
     workers: int = DEFAULT_WORKERS
     search_threads: int = 1
     max_steps: int = DEFAULT_MAX_STEPS
+    chunk_score_max_tokens: int = DEFAULT_AUXILIARY_TOKENS
+    compaction_max_tokens: int = DEFAULT_AUXILIARY_TOKENS
+    save_trajectories: bool = True
     reasoning_field: str = "omit"
     save_reasoning: bool = True
     verbosity: int = 0
@@ -42,6 +47,9 @@ class AgentSettings:
             workers=integer(env, "WORKERS", DEFAULT_WORKERS),
             search_threads=integer(env, "SEARCH_THREADS", 1, maximum=8),
             max_steps=integer(env, "MAX_STEPS", DEFAULT_MAX_STEPS),
+            chunk_score_max_tokens=integer(env, "CHUNK_SCORE_MAX_TOKENS", DEFAULT_AUXILIARY_TOKENS),
+            compaction_max_tokens=integer(env, "COMPACTION_MAX_TOKENS", DEFAULT_AUXILIARY_TOKENS),
+            save_trajectories=flag(env, "SAVE_TRAJECTORIES", "1"),
             reasoning_field=replay_field, save_reasoning=flag(env, "SAVE_REASONING_CONTENT", "1"),
             verbosity=integer(env, "VERBOSITY", 0, minimum=0, maximum=1),
         )

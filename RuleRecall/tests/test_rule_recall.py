@@ -189,6 +189,10 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
         assert good["correct_answers"] == good["submitted_rule_ids"] == [CITATION]
         assert good["document_metrics"]["f1"] == 1
         assert good["metrics"]["tool_call_efficiency"] == 0.5
+        with gzip.open(config.run_dir / good["trajectory"], "rt", encoding="utf-8") as stream:
+            trajectory = [json.loads(line) for line in stream]
+        assert len(trajectory) == good["metrics"]["llm_requests"] == 3
+        assert {item["id"] for item in trajectory} == {rows[0]["id"]}
         trace = json.loads((config.run_dir / good["conversation"]).read_text(encoding="utf-8"))
         assert trace["messages"][-1]["tool_call_id"] == "call-submit_rules"
         assert by_id[rows[2]["id"]]["metrics"]["f1"] == 0

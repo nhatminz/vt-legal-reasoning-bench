@@ -25,6 +25,7 @@ Khi có hướng dẫn riêng về quy trình, sử dụng công cụ theo hư�
 
 - `search_legal_rules(query, top_k)`: Tìm theo ngữ nghĩa trên **tiêu đề văn bản** bằng embedding; trả về `id` và `title` của các văn bản gần truy vấn nhất. Kết quả tìm kiếm là ứng viên, chưa xác nhận điều luật liên quan. `top_k` từ 1 đến 20.
 - `get_legal_rule(rule_id)`: Dùng `id` văn bản để đọc toàn văn `full_content`; có thể xác định điều khoản cụ thể và kiểm tra nội dung.
+  Nếu có `partial_document: true`, `full_content` chỉ chứa đoạn đã chọn. Dùng `selected_chunk`, `total_chunks` và `character_span` để xác định phạm vi đoạn trích. Chỉ kết luận về nội dung đã đọc.
 - `check_validity(rule_id, start, end)`: Kiểm tra hiệu lực **cấp văn bản** trong khoảng ngày `YYYY-MM-DD` bằng `ngay_co_hieu_luc` và `ngay_het_hieu_luc`. Kết quả có thể là `valid`, `partially_valid`, `invalid` hoặc `unknown`; không tự xác nhận hiệu lực ở cấp điều khoản hay quy định chuyển tiếp.
 - `check_relationship(rule_id)`: Xem quan hệ **trực tiếp** của văn bản với văn bản khác, gồm `target_id`, `target_title` và `relationship_type`. Nhãn quan hệ không tự chứng minh nội dung hoặc tác động pháp lý của sửa đổi, thay thế, bãi bỏ.
 - `create_file(content, path)`, `append_file(content, path)`, `read_file(path)`: Ghi mới, ghi thêm và đọc ghi chú UTF-8 trong workspace riêng của nhiệm vụ. `path` là đường dẫn tương đối; ghi chú không thay thế tài liệu pháp luật nguồn.

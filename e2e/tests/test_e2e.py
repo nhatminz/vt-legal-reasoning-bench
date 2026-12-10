@@ -243,9 +243,14 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
         assert summary["harness"]["tool_counts"]["submit_rules"] == 2  # Rejected requests, never dispatched.
         assert summary["harness"]["output_budget_failures"] == 1
         assert summary["harness"]["agent_errors"] == 1 and summary["harness"]["llm_steps"] == 7
+        assert summary["harness"]["llm_requests"] == 7 and summary["harness"]["chunk_scoring_calls"] == 0
         assert summary["harness"]["agent_token_usage"]["total_tokens"] == 700
         sources, _ = read_hashed_jsonl(config.run_dir / "generations.jsonl")
         assert len(sources) == 2 and all(row["raw_response"] == FINAL for row in sources)
+        with gzip.open(config.run_dir / sources[0]["metadata"]["trajectory"], "rt", encoding="utf-8") as stream:
+            trajectory = [json.loads(line) for line in stream]
+        assert {row["id"] for row in trajectory} == {sources[0]["doc_name"]}
+        assert trajectory[-1]["tools"] == []
         traces = [json.loads(p.read_text()) for p in (config.run_dir / "conversations").glob("*/*.json")]
         assert sorted(trace["status"] for trace in traces) == ["answered", "answered", "output_budget_failure"]
         assert sum((config.run_dir / trace["workspace"] / "notes.txt").is_file() for trace in traces) == 2
@@ -356,7 +361,7 @@ def test_final_turn_failures_are_not_generations(tmp_path, result, status):
         return 200, result
 
     with mock_server(respond) as url:
-        agent = ChatClient(url, "fixture-model", max_retries=0)
+        agent = ChatClient(url, "fixture-model", max_retries=0, max_tokens=512)
         saved = run_task("Một tình tiết.", None, agent, skill="Hướng dẫn", workspace_root=tmp_path / "workspaces",
                          max_steps=1, context_window=4096, save_reasoning=False)
     assert saved["status"] == status and saved["answer"] is None
@@ -392,10 +397,15 @@ def test_native_chat_refits_output_to_context_and_keeps_tool_payload():
 
     with mock_server(respond) as url:
         agent = ChatClient(url, "fixture-model", max_retries=0, max_tokens=131072, context_window=262144)
-        result, calls = agent.complete([{"role": "user", "content": "Tình tiết cần giải quyết."}], tools=CONCLUSION_TOOLS)
+        snapshots = []
+        result, calls = agent.complete(
+            [{"role": "user", "content": "Tình tiết cần giải quyết."}], tools=CONCLUSION_TOOLS,
+            on_request=lambda payload, call: snapshots.append((dict(payload), call["request_id"])),
+        )
     assert result["content"] == FINAL
     assert requests[1] == {**requests[0], "max_tokens": 2144}
     assert calls[0]["retry_max_tokens"] == calls[1]["max_tokens"] == 2144
+    assert snapshots == [(request, call["request_id"]) for request, call in zip(requests, calls)]
 
 
 def test_dataset_schema_is_shared_and_e2e_rejects_rendered_input(tmp_path):

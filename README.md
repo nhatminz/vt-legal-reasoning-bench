@@ -153,6 +153,15 @@ Chat endpoint phải hỗ trợ native OpenAI tool calls và trả `tool_calls` 
 
 `SEARCH_THREADS` mặc định là 1 và `MAX_STEPS` mặc định là 64 cho E2E và Rule Recall. Ở lượt `MAX_STEPS` của E2E, runner gỡ tools khỏi request và thêm một tin nhắn yêu cầu agent hoàn thành các bước còn lại theo system prompt và trả câu trả lời cuối cùng. Hướng dẫn này dùng chung cho Free và IRAC.
 
+### Văn bản dài và quản lý context
+
+Rule Recall, E2E-Free và E2E-IRAC dùng chung cơ chế quản lý context của Lebench. Khi biết context từ endpoint hoặc cấu hình, harness dự trữ `GENERATOR_MAX_OUTPUT_TOKENS` và thêm khoảng đệm bằng giá trị lớn hơn giữa 512 token và 2% context. Ngưỡng xử lý là 80% ngân sách input còn lại, ước tính từ số byte UTF-8 của request. Nếu dùng `auto` và endpoint thiếu thông tin, runner tiếp tục gửi request và dùng giới hạn do server báo. Có thể đặt rõ `GENERATOR_CONTEXT_WINDOW` để bật dự toán trong trường hợp này.
+
+- Khi kết quả `get_legal_rule` vượt ngưỡng, harness chia văn bản thành đoạn chồng lấn và dùng cùng model generator để chấm mức liên quan từ 0 đến 10. Model chấm đoạn thấy lịch sử trước lần đọc và các điểm trước đó trong giới hạn context. Agent nhận đoạn có điểm cao nhất, kèm `partial_document`, `selected_chunk`, `total_chunks` và `character_span`. Nếu server báo quá context trong lúc chấm, harness thử chia nhỏ. JSON điểm sai định dạng được thử lại một lần.
+- Khi lịch sử công cụ gần đầy context, harness dùng cùng model generator để tóm tắt các lượt đã hoàn tất. Request tiếp theo giữ system prompt, đề bài gốc và các lượt gần nhất còn phù hợp. Log hội thoại lưu nội dung các lượt gốc của agent và tool, thông tin tóm tắt trong `compactions` và điểm các đoạn trong `document_scoring`.
+- Hai loại request phụ chạy với tools rỗng, được tính vào số lượt gọi API và token usage, và có ngân sách riêng `CHUNK_SCORE_MAX_TOKENS` và `COMPACTION_MAX_TOKENS` (mặc định 2048 mỗi loại). `VERBOSITY=1` hiển thị điểm đoạn và mức giảm context. Khi phần input vẫn vượt ngân sách, trạng thái là `context_error`. Khi model phụ trả nội dung lỗi hoặc request phụ thất bại vì lý do khác, trạng thái là `auxiliary_error`.
+- Mỗi lượt chạy mẫu lưu một file `trajectories/<workspace-id>.jsonl.gz`. Mỗi dòng được ghi trước request, gồm ID mẫu, loại lượt gọi, step, messages, wire messages, tools, giới hạn output và ước tính input. Có thể tắt bằng `SAVE_TRAJECTORIES=0`. Trace dùng redaction của benchmark và tuân theo `SAVE_REASONING_CONTENT`. Đọc bằng `gzip.open(path, "rt", encoding="utf-8")`.
+
 Có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
 
 ## Resume, judge-only và score-only

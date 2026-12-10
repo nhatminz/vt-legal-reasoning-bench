@@ -26,6 +26,7 @@ from shared.evaluation.storage import (
 from shared.evaluation.workflow import bounded_map, pipelined_batches, run_log
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
+from shared.legal_harness.session import CONTEXT_COUNTERS
 from shared.legal_harness.workers import agent_identity, run_worker, start_agent_workers
 
 from .agent import run_task
@@ -66,6 +67,8 @@ def _check_output_dir(path: Path) -> None:
 def _apply_attempt(journal: JudgeJournal, sample, result: dict, trace: Path) -> None:
     metadata = {"harness": result["metrics"], "workspace": result["workspace"],
                 "conversation": trace.relative_to(journal.path).as_posix()}
+    if "trajectory" in result:
+        metadata["trajectory"] = result["trajectory"]
     if result["status"] == "answered":
         journal.save_generation(sample, result["answer"], result["calls"], **metadata)
     else:
@@ -137,6 +140,7 @@ def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) 
         "harness": {
             "tool_counts": dict(counts), "tool_calls": sum(counts.values()),
             "llm_steps": sum(row["llm_steps"] for row in harness_rows),
+            **{key: sum(row.get(key, 0) for row in harness_rows) for key in CONTEXT_COUNTERS},
             "retrieval_errors": sum(row["retrieval_errors"] for row in harness_rows),
             "failed_tool_calls": sum(row["failed_tool_calls"] for row in harness_rows),
             "agent_errors": sum(row["stage"] == "generation" for row in failures),
@@ -145,6 +149,8 @@ def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) 
             "agent_latency_seconds": sum(row["latency_seconds"] for row in harness_rows),
             "output_budget_failures": budget_failures["output_budget_failure"],
             "max_step_failures": budget_failures["max_steps"], "context_overflow_failures": budget_failures["context_overflow"],
+            "context_budget_failures": budget_failures["context_error"],
+            "auxiliary_failures": budget_failures["auxiliary_error"],
         },
     }
 
@@ -197,6 +203,8 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
                 corpus.verify_unchanged()
                 for folder in ("conversations", "workspaces"):
                     _check_output_dir(config.run_dir / folder)
+                if config.save_trajectories:
+                    _check_output_dir(config.run_dir / "trajectories")
                 if run_config.resume:
                     _recover_attempts(journal)
             journal.import_generations()
@@ -235,7 +243,7 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
                                     extra_redaction_keys=(config.embedding_key,)) as judge:
             async def generate(sample):
                 # The worker receives only the visible facts, never a dataset row.
-                result = await asyncio.wrap_future(pool.submit(run_worker, sample.model_input["facts_clean"]))
+                result = await asyncio.wrap_future(pool.submit(run_worker, sample.model_input["facts_clean"], sample.doc_name))
                 _save_attempt(journal, sample, result)
                 gen_bar.set_postfix(saved=len(journal.generations), refresh=False)
                 gen_bar.update()

@@ -1,0 +1,237 @@
+import gzip
+import json
+import stat
+
+import pytest
+
+from e2e_evaluation.agent import FINALIZATION_INSTRUCTION, run_task as conclude
+from rule_recall.agent import run_task as recall
+from shared.evaluation.api import RequestFailure
+from shared.legal_harness.chat import TOOLS, ChatClient
+from shared.legal_harness.context_management import ContextController, estimate_tokens, parse_chunk_score, split_overlapping
+
+
+class ScriptedChat(ChatClient):
+    def __init__(self, respond, *, window=8192, key="EMPTY"):
+        super().__init__("http://localhost/v1", "fixture", api_key=key, context_window=window,
+                         max_tokens=512, reasoning_field="reasoning")
+        self.respond = respond
+        self.sent = []
+
+    def complete(self, messages, *, tools, max_tokens, on_request):
+        payload = {"messages": self.wire_messages(messages), "max_tokens": max_tokens}
+        if tools:
+            payload["tools"] = tools
+        call = {"request_id": str(len(self.sent) + 1), "usage": {"total_tokens": 101},
+                "finish_reason": "stop", "status_code": 200}
+        on_request(payload, call)
+        self.sent.append(payload)
+        assistant = self.respond(payload, call)
+        if "tool_calls" in assistant:
+            call["finish_reason"] = "tool_calls"
+        return assistant, [call]
+
+
+def chat_message(content, *calls):
+    message = {"role": "assistant", "content": content, "reasoning_content": "hidden reasoning"}
+    if calls:
+        message["tool_calls"] = list(calls)
+    return message
+
+
+def tool_call(name, arguments):
+    return {"id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+class Corpus:
+    text = "Văn bản không trực tiếp liên quan.\n" * 550 + "\nĐiều 7. UNIQUE_RELEVANT_ARTICLE.\n"
+
+    def get(self, rule_id):
+        return {"rule_id": rule_id, "full_content": self.text}
+
+
+def read_trajectory(path):
+    with gzip.open(path, "rt", encoding="utf-8") as stream:
+        return [json.loads(line) for line in stream]
+
+
+def test_chunk_offsets_overlap_and_reconstruct_unicode():
+    document = "Điều 1. Quy định pháp luật.\n" * 90
+    chunks = list(split_overlapping(document, 160))
+    assert chunks[0][0] == 0 and chunks[-1][1] == len(document)
+    assert all(chunk == document[start:end] and estimate_tokens(chunk) <= 160 for start, end, chunk in chunks)
+    assert all(a[0] < b[0] < a[1] for a, b in zip(chunks, chunks[1:]))
+    assert parse_chunk_score('{"score": 8, "reason": "Có căn cứ"}')["score"] == 8
+
+
+@pytest.mark.parametrize("text", ['{"score":11,"reason":"x"}', '{"score":true,"reason":"x"}',
+                                  '{"score":9,"score":2,"reason":"x"}', '{"score":4,"reason":" "}'])
+def test_chunk_score_rejects_invalid_values(text):
+    with pytest.raises(ValueError):
+        parse_chunk_score(text)
+
+
+@pytest.mark.parametrize(("runner", "expected", "last_step"), [(recall, "submitted", 3), (conclude, "answered", 2)])
+def test_agents_use_scored_chunk_with_private_request_trace(tmp_path, runner, expected, last_step):
+    trajectory_dir = tmp_path / "trajectories"
+    trajectory_dir.mkdir()
+    first_score = True
+    agent_turns = 0
+    selected = {}
+    facts = "Tình tiết gốc chứa private-api-key của bài kiểm thử."
+
+    def respond(payload, call):
+        nonlocal agent_turns, first_score
+        trajectory, = trajectory_dir.glob("*.jsonl.gz")
+        # A complete compressed request row is on disk before calling the endpoint.
+        assert read_trajectory(trajectory)[-1]["request_id"] == call["request_id"]
+        messages = payload["messages"]
+        if messages[0]["content"].startswith("Score ONE"):
+            assert "tools" not in payload and payload["max_tokens"] == 256
+            if first_score:
+                first_score = False
+                return chat_message("malformed")
+            latest = "\n".join(message["content"] for message in messages[1:])
+            return chat_message(json.dumps({"score": 10 if "UNIQUE_RELEVANT_ARTICLE" in latest else 1,
+                                            "reason": "Điều khoản trong đoạn nguồn"}))
+        agent_turns += 1
+        assert payload["max_tokens"] == 512 and messages[1]["content"] == facts
+        if agent_turns == 1:
+            return chat_message("", tool_call("get_legal_rule", {"rule_id": "law"}))
+        selected.update(json.loads(messages[3]["content"]))
+        assert messages[2]["reasoning"] == "hidden reasoning"
+        if runner is conclude:
+            assert "tools" not in payload
+            assert messages[-1] == {"role": "user", "content": FINALIZATION_INSTRUCTION}
+            return chat_message("Kết luận tư pháp.")
+        assert "tools" in payload
+        return chat_message("", tool_call("submit_rules", {"rule_ids": ["Điều 7 Luật Mẫu 2020"]}))
+
+    agent = ScriptedChat(respond, key="private-api-key")
+    result = runner(facts, Corpus(), agent, skill="Legal task", workspace_root=tmp_path / "workspaces",
+                    max_steps=last_step, context_window=8192, score_max_tokens=256, compaction_max_tokens=256,
+                    trajectory_root=trajectory_dir, sample_id="sample", save_reasoning=False)
+    assert result["status"] == expected
+    assert selected["partial_document"] and "UNIQUE_RELEVANT_ARTICLE" in selected["full_content"]
+    start, end = selected["character_span"]
+    assert selected["full_content"] == Corpus.text[start:end]
+    assert "Score ONE" not in json.dumps(result["conversation"]["messages"])
+    scoring, = result["conversation"]["document_scoring"]
+    assert len(scoring["scores"]) > 1 and scoring["selected_chunk"] == selected["selected_chunk"]
+    assert scoring["scores"][scoring["selected_chunk"]]["score"] == 10
+    assert result["metrics"]["llm_steps"] == 2
+    assert result["metrics"]["chunk_scoring_calls"] == len(scoring["scores"]) + 1
+    assert result["metrics"]["token_usage"]["total_tokens"] == 101 * result["metrics"]["llm_requests"]
+    assert result["metrics"]["llm_requests"] == len(agent.sent)
+
+    path = tmp_path / result["trajectory"]
+    rows = read_trajectory(path)
+    assert rows[0]["kind"] == rows[-1]["kind"] == "agent"
+    assert sum(row["kind"] == "chunk_scoring_retry" for row in rows) == 1
+    assert {row["id"] for row in rows} == {"sample"}
+    assert len(rows) == len(agent.sent)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    trace_text = json.dumps(rows)
+    assert "private-api-key" not in trace_text and "hidden reasoning" not in trace_text
+    assert "reasoning" not in rows[-1]["wire_messages"][2]
+
+
+def test_compaction_keeps_original_transcript_and_preserves_final_instruction():
+    def respond(payload, _):
+        if payload["messages"][0]["content"].startswith("Summarize"):
+            assert "tools" not in payload
+            return chat_message("Đã đọc nguồn. Cần hoàn tất kết luận.")
+        assert payload["messages"][-1]["content"] == FINALIZATION_INSTRUCTION
+        assert payload["messages"][1]["content"] == "Tình tiết gốc"
+        assert "Working memory" in payload["messages"][2]["content"]
+        assert "tools" not in payload
+        return chat_message("Kết luận.")
+
+    agent = ScriptedChat(respond)
+    initial = [{"role": "system", "content": "Hướng dẫn"}, {"role": "user", "content": "Tình tiết gốc"}]
+    context = ContextController(agent, initial, TOOLS, context_window=8192, compaction_max_tokens=256)
+    context.append(chat_message("", tool_call("read_file", {"path": "notes.txt"})))
+    observation = {"content": "Thông tin trong hồ sơ.\n" * 1000}
+    context.append_tool_result("read_file", observation)
+    suffix = {"role": "user", "content": FINALIZATION_INSTRUCTION}
+    response, _ = context.agent_call(2, tools=[], suffix=(suffix,))
+    assert response["content"] == "Kết luận."
+    assert json.loads(context.audit[3]["content"]) == observation
+    assert context.audit[-1] == suffix and context.audit.count(suffix) == 1
+    assert context.compactions[0]["before_tokens"] > context.compactions[0]["after_tokens"]
+
+
+def test_server_context_rejection_retries_agent_with_compacted_history():
+    agent_requests = 0
+
+    def respond(payload, call):
+        nonlocal agent_requests
+        if payload["messages"][0]["content"].startswith("Summarize"):
+            return chat_message("Đã kiểm tra điều kiện pháp lý.")
+        agent_requests += 1
+        if agent_requests == 1:
+            call.update(status_code=400, error_type="context_overflow")
+            raise RequestFailure("context_overflow", "server rejected input", [call])
+        assert "Working memory" in payload["messages"][2]["content"]
+        return chat_message("Kết quả")
+
+    initial = [{"role": "system", "content": "Hướng dẫn"}, {"role": "user", "content": "Vụ việc"}]
+    context = ContextController(ScriptedChat(respond), initial, TOOLS, context_window=8192, compaction_max_tokens=256)
+    context.append(chat_message("", tool_call("search_legal_rules", {"query": "Luật"})))
+    context.append_tool_result("search_legal_rules", {"results": [{"id": "fixture" * 40}]})
+    response, _ = context.agent_call(2, tools=TOOLS)
+    assert response["content"] == "Kết quả"
+    assert [item["kind"] for item in context.requests] == ["agent", "compaction", "agent_retry"]
+
+
+def test_server_context_rejection_splits_scoring_chunk_and_preserves_offsets():
+    rejected = 0
+
+    def respond(payload, call):
+        nonlocal rejected
+        prompt = payload["messages"][-1]["content"]
+        chunk = prompt.split("(document law, chars ", 1)[1].split("\n", 1)[1]
+        if len(chunk) > 2600:
+            rejected += 1
+            call.update(status_code=400, error_type="context_overflow")
+            raise RequestFailure("context_overflow", "server rejected chunk", [call])
+        return chat_message(json.dumps({"score": 10 if "UNIQUE_RELEVANT_ARTICLE" in chunk else 1, "reason": "Điều 7"}))
+
+    initial = [{"role": "system", "content": "Hướng dẫn"}, {"role": "user", "content": "Vụ việc"}]
+    context = ContextController(ScriptedChat(respond), initial, TOOLS, context_window=8192, score_max_tokens=256)
+    context.append(chat_message("", tool_call("get_legal_rule", {"rule_id": "law"})))
+    result = context.score_large_document(Corpus().get("law"), step=1, call_id="get_legal_rule")
+    assert rejected
+    start, end = result["character_span"]
+    assert result["full_content"] == Corpus.text[start:end] and "UNIQUE_RELEVANT_ARTICLE" in result["full_content"]
+    scores = context.document_scoring[0]["scores"]
+    assert scores[0]["start"] == 0 and scores[-1]["end"] == len(Corpus.text)
+    assert sum("error_type" in item for item in context.requests) == rejected
+
+
+def test_unavailable_context_uses_server_validation_and_full_document():
+    agent = ScriptedChat(lambda *_: pytest.fail("unexpected auxiliary request"), window=None)
+    initial = [{"role": "system", "content": "Hướng dẫn"}, {"role": "user", "content": "Vụ việc"}]
+    context = ContextController(agent, initial, TOOLS, context_window=None)
+    document = Corpus().get("law")
+    assert context.score_large_document(document, step=1, call_id="get_legal_rule") is document
+    assert context.requests == []
+
+
+def test_auxiliary_failure_records_a_complete_tool_exchange(tmp_path):
+    def respond(payload, _):
+        if payload["messages"][0]["content"].startswith("Score ONE"):
+            return chat_message("invalid")
+        return chat_message("", tool_call("get_legal_rule", {"rule_id": "law"}),
+                            tool_call("create_file", {"path": "skipped.txt", "content": "skip"}))
+
+    result = recall("Vụ việc", Corpus(), ScriptedChat(respond), skill="Hướng dẫn",
+                    workspace_root=tmp_path / "workspaces", max_steps=3, context_window=8192,
+                    score_max_tokens=256)
+    assert result["status"] == "auxiliary_error" and result["failure_type"] == "technical"
+    assert result["metrics"]["llm_steps"] == 1 and result["metrics"]["chunk_scoring_calls"] == 2
+    assert [message["tool_call_id"] for message in result["conversation"]["messages"][-2:]] == [
+        "get_legal_rule", "create_file",
+    ]
+    assert not list(tmp_path.rglob("skipped.txt"))
+    assert "trajectory" not in result

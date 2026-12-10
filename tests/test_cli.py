@@ -23,7 +23,8 @@ def test_configuration_layers_and_mode_specific_settings(tmp_path):
         '[issue]\nEXPECTED_COUNT = 42\n'
         '[e2e]\nE2E_STRATEGY = "irac"\nBATCH_SIZE = 6\nMAX_STEPS = 64\n'
         '[e2e.free]\nLIMIT = 5\n'
-        '[e2e.irac]\nGENERATOR_CONTEXT_WINDOW = 500000\nSAVE_REASONING_CONTENT = false\nGENERATOR_EXTRA_BODY = {}\n',
+        '[e2e.irac]\nGENERATOR_CONTEXT_WINDOW = 500000\nSAVE_REASONING_CONTENT = false\nGENERATOR_EXTRA_BODY = {}\n'
+        'CHUNK_SCORE_MAX_TOKENS = 512\nCOMPACTION_MAX_TOKENS = 1024\nSAVE_TRAJECTORIES = false\n',
         encoding="utf-8",
     )
     issue = runner_environment("issue", path, {}, {})
@@ -34,12 +35,14 @@ def test_configuration_layers_and_mode_specific_settings(tmp_path):
     irac = E2EConfig.from_env(runner_environment("e2e", path, {}, {}))
     assert irac.strategy == "irac" and irac.context_window == 500000 and irac.max_steps == 64
     assert not irac.save_reasoning and irac.run.generator.parameters == {}
+    assert (irac.chunk_score_max_tokens, irac.compaction_max_tokens, irac.save_trajectories) == (512, 1024, False)
     assert irac.run.judge.parameters["chat_template_kwargs"] == {"thinking": True, "reasoning_effort": 75}
 
     process = {"E2E_STRATEGY": "free", "BATCH_SIZE": "4", "GENERATOR_API_KEY": "fixture-key"}
     free = E2EConfig.from_env(runner_environment("e2e", path, process, {"LIMIT": "2"}))
     assert free.strategy == "free" and free.run.limit == 2 and free.run.batch_size == 4
     assert free.save_reasoning and free.context_window is None
+    assert (free.chunk_score_max_tokens, free.compaction_max_tokens, free.save_trajectories) == (2048, 2048, True)
     assert free.run.generator.api_key == "fixture-key"
     assert free.run.generator.parameters == extra_body
     assert runner_environment("e2e", path, {}, {}, strategy="free")["LIMIT"] == "5"
