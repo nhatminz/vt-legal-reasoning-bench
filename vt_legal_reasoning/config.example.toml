@@ -13,7 +13,7 @@
 # Dùng biến môi trường GENERATOR_API_KEY, JUDGE_API_KEY và EMBEDDING_API_KEY cho các khóa thật.
 # JUDGE_MODEL = "DeepSeek-V4.1-Flash-1017"
 # JUDGE_RESPONSE_FORMAT = "json_schema"  # Hoặc json_object, none.
-# JUDGE_JSON_RETRIES = 5  # Tối đa sáu lượt trả JSON, tính cả lần gọi đầu tiên.
+# JUDGE_JSON_RETRIES = 5  # Conclusion và E2E có tối đa sáu lượt. Application xem cấu hình recovery bên dưới.
 # API_MAX_RETRIES = 3
 # RETRY_BACKOFF_SECONDS = 2
 # MODE = "full"
@@ -45,6 +45,7 @@
 # CHUNK_SCORE_MAX_TOKENS = 2048
 # COMPACTION_MAX_TOKENS = 2048
 # SAVE_TRAJECTORIES = true
+# TOKEN_COUNT_URL = ""  # Để trống để lấy /tokenize từ URL generator.
 # API_TIMEOUT_SECONDS = 600
 # EMBEDDING_BASE_URL = "http://172.29.131.136:8000/v1"
 # EMBEDDING_MODEL = "Nemotron-3-Embed-8B-BF16"
@@ -57,6 +58,11 @@
 # MAX_OUTPUT_TOKENS = 65536  # Alias cũ đặt ngân sách cho cả Generator và Judge.
 # JUDGE_CONCURRENCY = 30
 # GENERATION_JSONL = "/path/to/generations.jsonl"  # Với MODE = "judge-only".
+# JUDGE_TARGETED_RETRIES = 2
+# JUDGE_CRITERION_ATTEMPTS = 1
+# SECONDARY_JUDGE_BASE_URL = "http://secondary-host:8000/v1"
+# SECONDARY_JUDGE_MODEL = "your-secondary-judge"
+# SECONDARY_JUDGE_ATTEMPTS = 1
 
 [conclusion]
 # INPUT_JSONL = "/path/to/rule_conclusion_latest.jsonl"
@@ -87,6 +93,7 @@
 # CHUNK_SCORE_MAX_TOKENS = 2048
 # COMPACTION_MAX_TOKENS = 2048
 # SAVE_TRAJECTORIES = true
+# TOKEN_COUNT_URL = ""  # Điền URL đầy đủ nếu gateway không chuyển tiếp /tokenize.
 # VERBOSITY = 0
 # API_TIMEOUT_SECONDS = 600
 # EMBEDDING_BASE_URL = "http://172.29.131.136:8000/v1"

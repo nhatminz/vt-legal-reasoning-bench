@@ -94,7 +94,7 @@ Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa c
 - `GENERATOR_EXTRA_BODY` áp dụng cho cả năm task. Điền các tham số thinking theo chat template của model đang serve. Chuỗi trống hoặc `{}` dùng mặc định endpoint. Các file `.sh` export biến này dưới dạng JSON, ví dụ `export GENERATOR_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":true,"force_nonempty_content":true}}'`. Trong TOML có thể dùng `GENERATOR_EXTRA_BODY = { chat_template_kwargs = { enable_thinking = true, force_nonempty_content = true } }`. Các trường protocol như `messages`, `tools`, `model` và `max_tokens` do runner đặt.
 - Với Judge của E2E, runner mặc định bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng mặc định endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác. DeepSeek V4 trên vLLM hỗ trợ `on`, `off`, `low`, `high`, `xhigh`, `max` và effort từ 1–100. Qwen3 hỗ trợ `qwen3_on` và `qwen3_off` với effort trống. Khi dùng `JUDGE_EXTRA_BODY` để điều khiển thinking, để trống hai biến thinking của Judge.
 - `GENERATOR_MAX_OUTPUT_TOKENS` của E2E và Rule Recall và `JUDGE_MAX_OUTPUT_TOKENS` của E2E mặc định là 131072 token (128k) mỗi request. Các task còn lại dùng mặc định 65536 token.
-- `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra schema cục bộ. `JUDGE_JSON_RETRIES` mặc định là `5`, tương ứng tối đa sáu lượt trả kết quả có cấu trúc cho mỗi mẫu, tính cả lượt đầu. Có thể ghi đè qua TOML hoặc biến môi trường. Retry HTTP dùng chính sách riêng.
+- `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra cục bộ. `JUDGE_JSON_RETRIES` mặc định là `5`, tương ứng tối đa sáu lượt trả kết quả có cấu trúc cho Legal Conclusion và E2E, tính cả lượt đầu. Rule Application dùng các giới hạn riêng theo từng bước phục hồi mô tả bên dưới. Có thể ghi đè qua TOML hoặc biến môi trường. Retry HTTP dùng chính sách riêng.
 - `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. Với Rule Recall và E2E, `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `WORKERS` mặc định là 100. Để chạy trên 100 mẫu đồng thời, tăng cả ba biến. Generation lấy giới hạn nhỏ nhất trong ba biến và số mẫu còn lại. E2E mặc định `JUDGE_CONCURRENCY=100`. Các task còn lại dùng batch và concurrency mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
 
 ### Context theo endpoint
@@ -155,12 +155,18 @@ Chat endpoint phải hỗ trợ native OpenAI tool calls và trả `tool_calls` 
 
 ### Văn bản dài và quản lý context
 
-Rule Recall, E2E-Free và E2E-IRAC dùng chung cơ chế quản lý context của Lebench. Khi biết context từ endpoint hoặc cấu hình, harness dự trữ `GENERATOR_MAX_OUTPUT_TOKENS` và thêm khoảng đệm bằng giá trị lớn hơn giữa 512 token và 2% context. Ngưỡng xử lý là 80% ngân sách input còn lại, ước tính từ số byte UTF-8 của request. Nếu dùng `auto` và endpoint thiếu thông tin, runner tiếp tục gửi request và dùng giới hạn do server báo. Có thể đặt rõ `GENERATOR_CONTEXT_WINDOW` để bật dự toán trong trường hợp này.
+Rule Recall, E2E-Free và E2E-IRAC dùng `POST /tokenize` của vLLM để đếm token sau khi render messages và tool schemas với cùng chat template của generator. Context thực tế là giá trị nhỏ nhất trong các giới hạn có sẵn từ `GENERATOR_CONTEXT_WINDOW` (hoặc `/v1/models` ở chế độ `auto`) và `max_model_len` của tokenizer. Harness dự trữ `GENERATOR_MAX_OUTPUT_TOKENS` và một khoảng đệm bằng giá trị lớn hơn giữa 512 token và 2% context. Ngưỡng xử lý là 80% ngân sách input còn lại. Ước tính UTF-8 chỉ dùng để đề xuất ranh giới chia đoạn, rồi tokenizer xác nhận từng request. [Giao thức tokenizer vLLM](https://docs.vllm.ai/en/v0.34.0/api/vllm/entrypoints/serve/tokenize/protocol/)
+
+Mặc định `GENERATOR_BASE_URL=http://host:8000/v1` dùng `http://host:8000/tokenize`. Nếu generator đi qua gateway, cấu hình `TOKEN_COUNT_URL` hoặc cờ `--token-count-url` bằng URL trực tiếp đến tokenizer phục vụ cùng model và template. Runner thử đếm prompt trước khi chạy full và báo lỗi nếu endpoint đếm token không hoạt động. Nếu server không công bố giới hạn context ở cả hai endpoint, đặt `GENERATOR_CONTEXT_WINDOW` để bật kiểm tra ngân sách chủ động. Tokenizer dùng cùng API key của generator và bổ sung các request HTTP cho lượt chạy.
+
+```bash
+vt-legal-reasoning --task recall --limit 10 --token-count-url http://host:8000/tokenize
+```
 
 - Khi kết quả `get_legal_rule` vượt ngưỡng, harness chia văn bản thành đoạn chồng lấn và dùng cùng model generator để chấm mức liên quan từ 0 đến 10. Model chấm đoạn thấy lịch sử trước lần đọc và các điểm trước đó trong giới hạn context. Agent nhận đoạn có điểm cao nhất, kèm `partial_document`, `selected_chunk`, `total_chunks` và `character_span`. Nếu server báo quá context trong lúc chấm, harness thử chia nhỏ. JSON điểm sai định dạng được thử lại một lần.
 - Khi lịch sử công cụ gần đầy context, harness dùng cùng model generator để tóm tắt các lượt đã hoàn tất. Request tiếp theo giữ system prompt, đề bài gốc và các lượt gần nhất còn phù hợp. Log hội thoại lưu nội dung các lượt gốc của agent và tool, thông tin tóm tắt trong `compactions` và điểm các đoạn trong `document_scoring`.
-- Hai loại request phụ chạy với tools rỗng, được tính vào số lượt gọi API và token usage, và có ngân sách riêng `CHUNK_SCORE_MAX_TOKENS` và `COMPACTION_MAX_TOKENS` (mặc định 2048 mỗi loại). `VERBOSITY=1` hiển thị điểm đoạn và mức giảm context. Khi phần input vẫn vượt ngân sách, trạng thái là `context_error`. Khi model phụ trả nội dung lỗi hoặc request phụ thất bại vì lý do khác, trạng thái là `auxiliary_error`.
-- Mỗi lượt chạy mẫu lưu một file `trajectories/<workspace-id>.jsonl.gz`. Mỗi dòng được ghi trước request, gồm ID mẫu, loại lượt gọi, step, messages, wire messages, tools, giới hạn output và ước tính input. Có thể tắt bằng `SAVE_TRAJECTORIES=0`. Trace dùng redaction của benchmark và tuân theo `SAVE_REASONING_CONTENT`. Đọc bằng `gzip.open(path, "rt", encoding="utf-8")`.
+- Hai loại request phụ chạy với tools rỗng, được tính vào số lượt gọi API và token usage, và có ngân sách riêng `CHUNK_SCORE_MAX_TOKENS` và `COMPACTION_MAX_TOKENS` (mặc định 2048 mỗi loại). `VERBOSITY=1` hiển thị điểm đoạn và mức giảm context. Ba trạng thái kỹ thuật là `context_error` khi prompt vẫn vượt ngân sách, `auxiliary_error` khi model phụ thất bại, và `token_count_error` khi tokenizer gặp lỗi trong lúc xử lý mẫu.
+- Mỗi lượt chạy mẫu lưu một file `trajectories/<workspace-id>.jsonl.gz`. Mỗi dòng được ghi trước request, gồm ID mẫu, loại lượt gọi, step, messages, wire messages, tools, giới hạn output, `prompt_tokens` do server báo và `token_count_source=vllm_tokenize`. Có thể tắt ghi file bằng `SAVE_TRAJECTORIES=0`. Trace dùng redaction của benchmark và tuân theo `SAVE_REASONING_CONTENT`. Đọc bằng `gzip.open(path, "rt", encoding="utf-8")`.
 
 Có thể đặt riêng `EMBEDDING_TIMEOUT_SECONDS`. Workspace mới cho mỗi lần chạy sample chỉ chứa ghi chú của phiên đó.
 
@@ -191,33 +197,31 @@ GENERATION_JSONL="$BENCHMARK_ROOT/MCQIssue/outputs/issue-b200/generations.jsonl"
 
 Score-only dùng parser xác định và tính lại điểm MCQ tại chỗ. Lỗi endpoint hoặc envelope không đưa vào mẫu số MCQ. Bài làm sai định dạng, rỗng hoặc hết ngân sách được ghi là lỗi model và có F1 bằng 0 theo chính sách MCQ.
 
-### Rule Application và lỗi evidence
+### Rule Application và evidence theo ID
 
-Judge sao chép đoạn ngắn nhất đủ chứng minh điểm từ `model_answer`. Validator tìm lần lượt đoạn trích chính xác, đoạn khớp sau chuẩn hóa Unicode NFC và khoảng trắng, rồi đoạn khớp theo quy tắc định dạng. Các quy tắc định dạng nhận diện cặp nhấn Markdown và backtick nội dòng, ngoặc kép tương đương, dấu đầu dòng và blockquote có ngữ cảnh rõ ràng, escape Markdown và một số ký hiệu LaTeX tương đương trong công thức nội dòng. Evidence được lấy trực tiếp từ lát cắt liên tục `model_answer[start:end]`. Nếu cùng một cách chuẩn hóa dẫn đến các đoạn nguồn khác nhau, Judge sẽ được yêu cầu xác minh.
+Protocol `imrs_evidence_v5` lập chỉ mục toàn bộ `model_answer` theo câu, dòng, mục Markdown và hàng bảng. Judge trả `evidence_ids` từ các đoạn của mẫu hiện tại. Schema được sinh riêng cho từng request, với các khóa bắt buộc là đúng những criterion cần chấm. Trình kiểm tra cục bộ xác minh score 0–2, giải thích và evidence, rồi dùng offset ký tự để trích nguyên văn `model_answer[start:end]`. ID xác nhận nguồn của evidence. Judge vẫn phải đánh giá mức độ hỗ trợ điểm theo rubric. Matcher cũ tiếp tục phục vụ dữ liệu trích dẫn của protocol trước.
 
-Khi chưa khớp, validator tìm đoạn liên tục quanh các từ chung ít lặp, kèm biên câu, mệnh đề và dòng. Đoạn evidence tối đa 512 ký tự và 80 token được dò tối đa 192 ứng viên từ tối đa 8 vị trí neo trong đoạn trích, với 12 lần xuất hiện nguồn cho mỗi neo. Chấp nhận tự động cần ít nhất 48 ký tự, 9 từ viết thường và 2 vị trí neo. Chỉ được khác một token, với ít nhất hai từ khớp ở mỗi phía, độ khớp token tối thiểu 0,89 và độ khớp ký tự tối thiểu 0,97. Điểm xếp hạng lấy giá trị nhỏ hơn giữa hai tỷ lệ và phải hơn các ứng viên ở đoạn nguồn khác ít nhất 0,04. Các ngưỡng yêu cầu ngữ cảnh đủ dài để xác định đoạn gốc và giữ chuỗi ngắn hoặc mơ hồ cho Judge kiểm tra.
+Runner giữ từng tiêu chí hợp lệ và chỉ gửi các tiêu chí còn thiếu hoặc lỗi ở các lượt sau.
 
-Mọi ký tự ngoài token được sửa phải khớp sau chuẩn hóa định dạng. Quy tắc tự động hỗ trợ lỗi dấu theo cụm cố định như `yêu tố` thành `yếu tố`, một chữ cái ASCII bị lặp trong từ dài, hoặc một ký tự khác hệ chữ nằm giữa một từ Latin đủ dài. Cụm phủ định, nghĩa vụ, ngoại lệ, số liệu, điều khoản, toán tử và tên chủ thể được bảo vệ bằng yêu cầu khớp ngữ cảnh và các kiểm tra bổ sung. Lỗi đổi nhiều token, dịch thuật, paraphrase hoặc ghép đoạn rời cần Judge xác minh. Ví dụ `existencia` và `existence` có thể xuất hiện trong gợi ý cho Judge, còn evidence được lưu là đoạn nguyên văn từ nguồn.
+1. Chấm toàn mẫu.
+2. Chấm nhóm tiêu chí còn thiếu, tối đa `JUDGE_TARGETED_RETRIES` lần. Mặc định là giá trị nhỏ hơn giữa 2 và `JUDGE_JSON_RETRIES`.
+3. Chấm từng tiêu chí còn thiếu, tối đa `JUDGE_CRITERION_ATTEMPTS` lần mỗi tiêu chí, mặc định 1.
+4. Nếu cấu hình cả `SECONDARY_JUDGE_BASE_URL` và `SECONDARY_JUDGE_MODEL`, chấm từng tiêu chí còn thiếu bằng Judge dự phòng, tối đa `SECONDARY_JUDGE_ATTEMPTS` lần mỗi tiêu chí, mặc định 1. Đặt `SECONDARY_JUDGE_API_KEY` qua môi trường khi cần xác thực.
 
-`errors.jsonl` phân biệt `invalid_judge_json`, `invalid_judge_schema` và `invalid_judge_evidence`. Validator báo lỗi theo `issue_id`, `criterion_id`, `evidence_index`, nội dung và lý do. Vị trí `null` có thể chỉ cả trường evidence. Lượt sửa nhận phản hồi gốc của lượt trước, danh sách lỗi, tối đa ba gợi ý nguyên văn cho mỗi trích dẫn và `model_answer`. Tiêu chí đã hợp lệ được giữ qua các lượt retry. Với sửa evidence, runner giữ score, explanation và các đoạn đã hợp lệ. Judge có thể đổi điểm ở tiêu chí còn lỗi nếu cung cấp explanation mới theo rubric và evidence vượt qua kiểm tra. Với JSON có ký tự điều khiển chưa escape bên trong chuỗi, validator chỉ escape ký tự đó rồi chạy lại strict JSON, schema và evidence validation đầy đủ.
+Lượt chỉ sửa evidence giữ điểm, giải thích và các ID đã hợp lệ. Nếu bằng chứng hợp lệ buộc phải đổi điểm, Judge trả giải thích mới và `rescore_reason` theo rubric. Lỗi kỹ thuật kéo dài được ghi là `unresolved_criteria` trong `errors.jsonl` và danh sách cần xem xét trong `summary.json`. Mẫu đó chưa có điểm IMRS và khác trường hợp tham chiếu `needs_review`.
 
-Protocol hiện tại là `imrs_evidence_v4` cho Rule Application và `cmdrs_scored_review_v1` cho Legal Conclusion và E2E. Version được ghi trong `config.json`, `evaluations.jsonl` và `summary.json`. Phản hồi cuối của Judge lưu trong `raw_judge_response`. Các phản hồi bị từ chối nằm trong metadata của lượt gọi và `errors.jsonl`. Kết quả đã kiểm tra và ghép nằm trong `issues_evaluation`. `evidence_recovery` ghi cách phục hồi, vị trí nguồn theo chỉ số ký tự bắt đầu từ 0, SHA-256 của phản hồi và thứ tự lượt kiểm tra. Resume replay các phản hồi theo thứ tự để kiểm tra lại kết quả đã lưu.
+`judge_progress.jsonl` lưu từng lần gọi và phản hồi gốc, kết quả xác minh tiêu chí, phase và hash của schema. `evaluations.jsonl` ghi kết quả đầy đủ, nguồn mỗi evidence và phản hồi Judge cuối. Resume kiểm tra fingerprint và phát lại các phản hồi trong checkpoint để giữ chính xác các tiêu chí hợp lệ. Các giới hạn retry áp dụng mỗi lần chạy hoặc resume. Nếu endpoint hết context kể cả khi chấm từng tiêu chí, xem các lỗi trong summary và kiểm tra context của Judge.
 
-Trong `summary.json`, mỗi mẫu có điểm thuộc một nhóm recovery theo thứ tự ưu tiên Judge retry, fuzzy, định dạng, Unicode và khoảng trắng, sửa cú pháp JSON, rồi không cần recovery. Số sự kiện evidence cho biết số lượt khôi phục đoạn trích theo phương pháp, với khả năng một mẫu có nhiều sự kiện. Số phản hồi JSON tính theo lượt gọi. Mẫu còn lỗi evidence nằm trong lỗi kỹ thuật và nằm ngoài `scored_count`.
-
-Dùng lệnh sau để tiếp tục một run Application cùng protocol, cấu hình và tập mẫu. Runner lấy câu trả lời từ checkpoint và chỉ gọi Judge cho các mẫu có generation nhưng còn thiếu evaluation, kể cả mẫu hết retry trước đó.
-
-```bash
-RESUME=1 RUN_ID='<run-id>' bash scripts/evaluate.sh application
-```
-
-Để chấm theo protocol mới từ run cũ, tạo run `judge-only` với `RUN_ID` mới và dùng `generations.jsonl` đã lưu cùng dataset cũ. Mọi generation hợp lệ được chọn sẽ được chấm theo protocol hiện tại trong thư mục riêng. Để resume run `judge-only`, truyền lại `MODE`, `GENERATION_JSONL` và `RUN_ID` như cũ, rồi thêm `RESUME=1`.
+Để chấm lại từ generation cũ, giữ nguyên dataset, dùng `RUN_ID` mới và giữ `config.json` của run nguồn bên cạnh `generations.jsonl`. Runner đọc câu trả lời đã lưu và gọi Judge cho các generation hợp lệ được chọn.
 
 ```bash
-MODE=judge-only RUN_ID=application-v4 \
-  GENERATION_JSONL='/path/to/old-run/generations.jsonl' \
-  bash scripts/evaluate.sh application
+INPUT_JSONL='/path/to/original/rule_application_latest.jsonl' \
+MODE=judge-only RUN_ID=application-v5 \
+GENERATION_JSONL='/path/to/old-run/generations.jsonl' \
+bash scripts/evaluate.sh application
 ```
+
+Để tiếp tục run `judge-only` v5, chạy lại cùng lệnh và thêm `RESUME=1`. Để tiếp tục run full v5, dùng `RESUME=1` cùng `RUN_ID` và cấu hình của run đó.
 
 ## Điểm và artifacts
 

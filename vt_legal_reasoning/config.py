@@ -36,7 +36,12 @@ SETTINGS = frozenset({
     "JUDGE_MAX_OUTPUT_TOKENS", "JUDGE_CONCURRENCY", "JUDGE_EXTRA_BODY", "JUDGE_RESPONSE_FORMAT", "JUDGE_JSON_RETRIES",
     "EMBEDDING_BASE_URL", "EMBEDDING_MODEL", "EMBEDDING_INDEX_MODEL", "EMBEDDING_API_KEY", "EMBEDDING_TIMEOUT_SECONDS",
     "WORKERS", "SEARCH_THREADS", "MAX_STEPS", "CONTEXT_WINDOW", "VERBOSITY", "E2E_STRATEGY", "MAX_OUTPUT_TOKENS",
-    "CHUNK_SCORE_MAX_TOKENS", "COMPACTION_MAX_TOKENS", "SAVE_TRAJECTORIES",
+    "CHUNK_SCORE_MAX_TOKENS", "COMPACTION_MAX_TOKENS", "SAVE_TRAJECTORIES", "TOKEN_COUNT_URL",
+    "JUDGE_TARGETED_RETRIES", "JUDGE_CRITERION_ATTEMPTS", "SECONDARY_JUDGE_ATTEMPTS",
+    "SECONDARY_JUDGE_BASE_URL", "SECONDARY_JUDGE_MODEL", "SECONDARY_JUDGE_API_KEY",
+    "SECONDARY_JUDGE_CONTEXT_WINDOW", "SECONDARY_JUDGE_MAX_OUTPUT_TOKENS", "SECONDARY_JUDGE_CONCURRENCY",
+    "SECONDARY_JUDGE_RESPONSE_FORMAT", "SECONDARY_JUDGE_EXTRA_BODY",
+    "SECONDARY_JUDGE_THINKING_MODE", "SECONDARY_JUDGE_REASONING_EFFORT",
 })
 
 
@@ -64,7 +69,7 @@ def _read_section(values: object, section: str) -> dict[str, str]:
             settings[key] = "1" if value else "0"
         elif isinstance(value, (str, int, float)):
             settings[key] = str(value)
-        elif key in {"GENERATOR_EXTRA_BODY", "JUDGE_EXTRA_BODY"} and isinstance(value, dict):
+        elif key in {"GENERATOR_EXTRA_BODY", "JUDGE_EXTRA_BODY", "SECONDARY_JUDGE_EXTRA_BODY"} and isinstance(value, dict):
             try:
                 settings[key] = json.dumps(value, ensure_ascii=False, allow_nan=False)
             except (TypeError, ValueError):

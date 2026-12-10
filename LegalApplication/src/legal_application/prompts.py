@@ -4,19 +4,14 @@ import json
 from functools import lru_cache
 from importlib.resources import files
 
-from shared.evaluation.validation import JudgeRepair
-
 from .data import Sample
-from .scoring import RUBRIC_JUDGE_SCHEMA, evaluation_plan
 
 EVIDENCE_REPAIR = """
-Sửa theo repair.validation_errors. issue_id là I + issue_index. evidence_index bắt đầu từ 0 và
-null chỉ toàn bộ trường. candidate_excerpts là gợi ý trích nguyên văn từ model_answer. Kiểm tra
-đoạn đó có hỗ trợ điểm theo rubric, hoặc tự tìm đoạn khác trong model_answer. Giữ nguyên tiêu chí
-đã hợp lệ, trạng thái review, và các đoạn trích đã hợp lệ. Khi chỉ sửa evidence, giữ score và
-explanation. Chỉ đổi điểm của tiêu chí có lỗi nếu câu trả lời gốc thiếu căn cứ cho điểm cũ. Khi
-đổi điểm, viết explanation mới chỉ rõ yêu cầu rubric và căn cứ của điểm mới. Với lỗi JSON hoặc
-schema, sửa cấu trúc và giữ nội dung hợp lệ. Trả JSON đầy đủ theo schema và escape đúng mọi chuỗi.
+Chỉ trả các tiêu chí trong requested_criteria. Khi có bản nháp trong repair.drafts và điểm vẫn
+có căn cứ, chỉ trả evidence_ids và giữ tất cả valid_evidence_ids. Python giữ nguyên điểm, giải
+thích và ghi chú tham chiếu. Với điểm 0 do bỏ sót, dùng [] nếu không có đoạn làm căn cứ. Nếu bài
+làm không đủ căn cứ cho điểm cũ, trả điểm mới, explanation mới và rescore_reason nêu rõ yêu cầu
+của rubric làm thay đổi điểm. Giữ đúng schema của từng tiêu chí.
 """.strip()
 
 
@@ -39,15 +34,22 @@ def rubric_generator_messages(sample: Sample) -> list[dict]:
             {"role": "user", "content": "\n\n".join(parts)}]
 
 
-def rubric_judge_messages(sample: Sample, response: str, repair: JudgeRepair | None) -> list[dict]:
-    raw = sample.raw
-    payload = {"doc_name": sample.doc_name, "category": raw["category"], **raw["input"],
-               "expected_answer": raw["expected_answer"], "rubrics": raw["rubrics"],
-               "model_answer": response, "evaluation_plan": evaluation_plan(sample)}
-    system = prompt_text("judge_system") + "\nJSON SCHEMA:\n" + json.dumps(RUBRIC_JUDGE_SCHEMA, ensure_ascii=False)
-    if repair:
+def indexed_judge_messages(state, targets, schema) -> list[dict]:
+    raw = state.sample.raw
+    selected = set(targets)
+    issues = []
+    for issue in raw["rubrics"]["issues"]:
+        criteria = [criterion for criterion in issue["criteria"] if criterion["criterion_id"] in selected]
+        if criteria:
+            issues.append({**issue, "criteria": criteria})
+    payload = {**raw["input"], "doc_name": state.sample.doc_name, "expected_answer": raw["expected_answer"],
+               "rubrics": {**raw["rubrics"], "issues": issues}, "requested_criteria": targets,
+               "model_answer_passages": {eid: passage.text for eid, passage in state.index.items()}}
+    system = prompt_text("judge_system") + "\nJSON SCHEMA:\n" + json.dumps(schema, ensure_ascii=False)
+    if state.attempts:
         system += "\n\n" + EVIDENCE_REPAIR
-        payload["repair"] = {"previous_judge_response": repair.previous_judge_response, "error_type": repair.error_type,
-                             "validation_errors": repair.validation_errors}
+        payload["repair"] = {"drafts": {criterion: state.drafts[criterion] for criterion in targets if criterion in state.drafts},
+                             "errors": [error for error in state.attempts[-1]["errors"]
+                                        if error.get("criterion_id") in selected or "criterion_id" not in error]}
     return [{"role": "system", "content": system},
             {"role": "user", "content": json.dumps(payload, ensure_ascii=False, allow_nan=False)}]

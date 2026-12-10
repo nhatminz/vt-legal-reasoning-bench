@@ -24,6 +24,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, metavar="FILE",
                         help=f"TOML file (default: ${CONFIG_ENV}, ./{CONFIG_FILENAME}, then user config).")
     parser.add_argument("--strategy", choices=E2E_STRATEGIES, help="Select the E2E strategy.")
+    parser.add_argument("--token-count-url", metavar="URL", help="Override the vLLM tokenizer URL for Rule Recall or E2E.")
     parser.add_argument("--limit", metavar="N|all", help="Override LIMIT for this run.")
     parser.add_argument("--mode", help="Override MODE, for example 'full' or 'validate-only'.")
     parser.add_argument("--run-id", help="Override RUN_ID for this run.")
@@ -42,9 +43,12 @@ def main(argv: list[str] | None = None) -> int:
         task = "recall"
     if args.strategy is not None and task != "e2e":
         parser.error("--strategy requires an E2E task")
+    if args.token_count_url is not None and task not in {"recall", "e2e"}:
+        parser.error("--token-count-url requires Rule Recall or E2E")
     if alias_strategy is not None and args.strategy not in (None, alias_strategy):
         parser.error(f"--strategy {args.strategy} conflicts with --task {args.task}")
-    overrides = {key: value for key, value in {"LIMIT": args.limit, "MODE": args.mode, "RUN_ID": args.run_id}.items()
+    overrides = {key: value for key, value in {"LIMIT": args.limit, "MODE": args.mode, "RUN_ID": args.run_id,
+                                              "TOKEN_COUNT_URL": args.token_count_url}.items()
                  if value is not None}
     if args.resume is not None:
         overrides["RESUME"] = "1" if args.resume else "0"

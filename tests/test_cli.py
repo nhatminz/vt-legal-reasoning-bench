@@ -24,7 +24,8 @@ def test_configuration_layers_and_mode_specific_settings(tmp_path):
         '[e2e]\nE2E_STRATEGY = "irac"\nBATCH_SIZE = 6\nMAX_STEPS = 64\n'
         '[e2e.free]\nLIMIT = 5\n'
         '[e2e.irac]\nGENERATOR_CONTEXT_WINDOW = 500000\nSAVE_REASONING_CONTENT = false\nGENERATOR_EXTRA_BODY = {}\n'
-        'CHUNK_SCORE_MAX_TOKENS = 512\nCOMPACTION_MAX_TOKENS = 1024\nSAVE_TRAJECTORIES = false\n',
+        'CHUNK_SCORE_MAX_TOKENS = 512\nCOMPACTION_MAX_TOKENS = 1024\nSAVE_TRAJECTORIES = false\n'
+        'TOKEN_COUNT_URL = "http://tokenizer:8000/tokenize"\n',
         encoding="utf-8",
     )
     issue = runner_environment("issue", path, {}, {})
@@ -36,6 +37,7 @@ def test_configuration_layers_and_mode_specific_settings(tmp_path):
     assert irac.strategy == "irac" and irac.context_window == 500000 and irac.max_steps == 64
     assert not irac.save_reasoning and irac.run.generator.parameters == {}
     assert (irac.chunk_score_max_tokens, irac.compaction_max_tokens, irac.save_trajectories) == (512, 1024, False)
+    assert irac.token_count_url == "http://tokenizer:8000/tokenize"
     assert irac.run.judge.parameters["chat_template_kwargs"] == {"thinking": True, "reasoning_effort": 75}
 
     process = {"E2E_STRATEGY": "free", "BATCH_SIZE": "4", "GENERATOR_API_KEY": "fixture-key"}
@@ -99,6 +101,7 @@ def test_irac_alias_and_cli_resume_flags(tmp_path, monkeypatch, run_id):
         assert executable == sys.executable and command == [sys.executable, "-m", "e2e_evaluation"]
         assert env["E2E_STRATEGY"] == "irac" and env["CONTEXT_WINDOW"] == "500000"
         assert env["MODE"] == "validate-only" and env["RESUME"] == "0"
+        assert env["TOKEN_COUNT_URL"] == "http://mock:8001/tokenize"
         if run_id is None:
             assert re.fullmatch(r"\d{8}T\d{6}\.\d{6}Z-org-DeepSeek-V4\.1-Flash", env["RUN_ID"])
         else:
@@ -106,7 +109,8 @@ def test_irac_alias_and_cli_resume_flags(tmp_path, monkeypatch, run_id):
         raise SystemExit(0)
 
     monkeypatch.setattr("vt_legal_reasoning.launch.os.execve", handoff)
-    args = ["--task", "irac", "--config", str(path), "--mode", "validate-only", "--no-resume"]
+    args = ["--task", "irac", "--config", str(path), "--mode", "validate-only", "--no-resume",
+            "--token-count-url", "http://mock:8001/tokenize"]
     if run_id is not None:
         args += ["--run-id", run_id]
     with pytest.raises(SystemExit) as result:

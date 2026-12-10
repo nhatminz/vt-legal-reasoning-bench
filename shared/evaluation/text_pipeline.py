@@ -9,13 +9,14 @@ from .api import EvaluationClient, RequestFailure
 from .context import log_contexts, resolve_contexts
 from .journal import JudgeJournal, check_expected_count, make_snapshot, read_source
 from .judging import JudgeProtocol, evaluate_sample
-from .storage import file_hash, prepare_run, run_lock
+from .storage import atomic_jsonl, file_hash, prepare_run, run_lock
 from .workflow import bounded_map, pipelined_batches, run_log
 
 
 async def run_text(config, samples, digest: str, *, generator_messages, judge: JudgeProtocol, prompts: dict,
                    implementation: str, metric: str, score_field: str, main_score: str, category_of=None,
-                   additional_identity=None, generator_transport=None, judge_transport=None, summary_telemetry=None) -> dict:
+                   additional_identity=None, generator_transport=None, judge_transport=None, summary_telemetry=None,
+                   prepare_evaluator=None, extra_journals: tuple[str, ...] = ()) -> dict:
     """Batch text-only generation and judging for the two rubric tasks."""
     check_expected_count(config, len(samples))
     source = read_source(config, samples, digest)
@@ -25,8 +26,11 @@ async def run_text(config, samples, digest: str, *, generator_messages, judge: J
     snapshot = make_snapshot(config, digest, len(samples), selected, source, metric=metric,
                              implementation=implementation, prompts=prompts, schema=judge.schema,
                              additional_identity=additional_identity)
-    prepare_run(config)
+    prepare_run(config, extra_files=extra_journals)
     with run_lock(config.run_dir / ".run.lock"), run_log(config.run_dir / "run.log", config.task) as logger:
+        if not config.resume:
+            for filename in extra_journals:
+                atomic_jsonl(config.run_dir / filename, [])
         journal = JudgeJournal(config, selected, snapshot, source, logger, parse_evaluation=judge.parse,
                                score_field=score_field, main_score=main_score, category_of=category_of,
                                replay_evaluation=judge.replay)
@@ -45,7 +49,8 @@ async def run_text(config, samples, digest: str, *, generator_messages, judge: J
                 return summarize("input_validated")
             journal.import_generations()
             summarize("running")
-            await _execute(config, journal, generator_messages, judge, generator_transport, judge_transport, summarize)
+            await _execute(config, journal, generator_messages, judge, generator_transport, judge_transport, summarize,
+                           prepare_evaluator)
             if file_hash(config.input_path) != digest:
                 raise ValueError("Input dataset changed during evaluation")
             if source is not None:
@@ -60,7 +65,8 @@ async def run_text(config, samples, digest: str, *, generator_messages, judge: J
             raise
 
 
-async def _execute(config, journal, generator_messages, protocol, generator_transport, judge_transport, summarize):
+async def _execute(config, journal, generator_messages, protocol, generator_transport, judge_transport, summarize,
+                   prepare_evaluator):
     targets = list(journal.samples.values())
     async with AsyncExitStack() as stack:
         generator = None
@@ -71,6 +77,7 @@ async def _execute(config, journal, generator_messages, protocol, generator_tran
         judge = await stack.enter_async_context(
             EvaluationClient(config, config.judge, "evaluation", journal.logger, judge_transport),
         )
+        evaluator = await prepare_evaluator(stack, journal, judge) if prepare_evaluator else None
         gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="Generation",
                                            position=0, unit="case", dynamic_ncols=True, disable=None)) if generator else None
         judge_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.evaluations), desc="Judge",
@@ -87,7 +94,10 @@ async def _execute(config, journal, generator_messages, protocol, generator_tran
             gen_bar.update()
 
         async def evaluate(sample):
-            await evaluate_sample(sample, journal, judge, protocol)
+            if evaluator is None:
+                await evaluate_sample(sample, journal, judge, protocol)
+            else:
+                await evaluator(sample)
             judge_bar.set_postfix(saved=len(journal.evaluations), refresh=False)
             judge_bar.update()
 

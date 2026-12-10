@@ -1,3 +1,5 @@
+"""IMRS score aggregation and legacy quote-based evidence validation."""
+
 from __future__ import annotations
 
 import json
@@ -15,7 +17,7 @@ from .data import Sample
 from .evidence import EvidenceMatcher
 
 IMRS_METRIC = "imrs_v1"
-JUDGE_VALIDATION_PROTOCOL = "imrs_evidence_v4"
+JUDGE_VALIDATION_PROTOCOL = "imrs_evidence_v5"
 RUBRIC_JUDGE_SCHEMA = load_schema(__package__, "rubric_judge")
 _EVIDENCE = "evidence_from_model_answer"
 
@@ -37,6 +39,12 @@ class LabelError(JudgeValidationError):
     def __init__(self, message: str, *, kind: str = "invalid_judge_schema", errors: list[dict] | None = None):
         super().__init__(kind, message, errors or [{"reason": message}])
 
+
+def application_components(issue_results: list[dict]) -> dict:
+    scores = [issue["application_score"] for issue in issue_results if issue["application_score"] is not None]
+    average = mean(scores) if scores else None
+    return {"application_score": average, "application_score_10": 10 * average if average is not None else None,
+            "issues": issue_results}
 
 def evaluation_plan(sample: Sample) -> dict:
     issues = [
@@ -126,10 +134,7 @@ def _validate_labels(labels: dict, sample: Sample, matcher: EvidenceMatcher) -> 
     review = any(row["evaluation_status"] != "scored" for row in issue_results)
     if labels["needs_review"] != review or labels["evaluation_status"] != ("needs_review" if review else "completed"):
         raise LabelError("Judge sample review status is inconsistent with its issue evaluations")
-    issue_scores = [row["application_score"] for row in issue_results if row["application_score"] is not None]
-    application = mean(issue_scores) if issue_scores else None
-    components = {"application_score": application,
-                  "application_score_10": 10 * application if application is not None else None, "issues": issue_results}
+    components = application_components(issue_results)
     return {**labels, "issues_evaluation": validated_rows, "score_components": components}, evidence_errors, events
 
 
@@ -254,6 +259,8 @@ def _merge_evidence(old, new, prior, current, matcher, events):
             replacements.append((index, quote))
     if None in prior:
         if not replacements:
+            if old["score"] == 0 and not current and new.get(_EVIDENCE) == []:
+                return {**old, _EVIDENCE: []}, []
             return old, []
         events.extend(_repair_event(prior[None], quote, matcher, "Judge supplied previously missing evidence")
                       for _, quote in replacements)
@@ -263,7 +270,7 @@ def _merge_evidence(old, new, prior, current, matcher, events):
     remaining = iter(replacements)
     # A complete response that echoes all locked evidence may explicitly omit an
     # invalid excerpt. A partial response cannot erase the unresolved slots.
-    may_omit = bool(good or replacements) and not any(echoes.values()) and not current
+    may_omit = (old["score"] == 0 or bool(good or replacements)) and not any(echoes.values()) and not current
     for index, quote in enumerate(old[_EVIDENCE]):
         if index not in prior:
             repaired.append(quote)

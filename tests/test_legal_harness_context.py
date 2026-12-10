@@ -7,8 +7,10 @@ import pytest
 from e2e_evaluation.agent import FINALIZATION_INSTRUCTION, run_task as conclude
 from rule_recall.agent import run_task as recall
 from shared.evaluation.api import RequestFailure
-from shared.legal_harness.chat import TOOLS, ChatClient
-from shared.legal_harness.context_management import ContextController, estimate_tokens, parse_chunk_score, split_overlapping
+from shared.legal_harness.chat import TOOLS, ChatClient, TokenCountError
+from shared.legal_harness.context_management import (
+    ContextBudgetError, ContextController, estimate_tokens, parse_chunk_score, split_overlapping,
+)
 
 
 class ScriptedChat(ChatClient):
@@ -17,6 +19,9 @@ class ScriptedChat(ChatClient):
                          max_tokens=512, reasoning_field="reasoning")
         self.respond = respond
         self.sent = []
+
+    def count_tokens(self, messages, *, tools=()):
+        return estimate_tokens({"messages": self.wire_messages(messages), "tools": tools}), self.context_window
 
     def complete(self, messages, *, tools, max_tokens, on_request):
         payload = {"messages": self.wire_messages(messages), "max_tokens": max_tokens}
@@ -127,6 +132,7 @@ def test_agents_use_scored_chunk_with_private_request_trace(tmp_path, runner, ex
     path = tmp_path / result["trajectory"]
     rows = read_trajectory(path)
     assert rows[0]["kind"] == rows[-1]["kind"] == "agent"
+    assert all(row["token_count_source"] == "vllm_tokenize" and row["prompt_tokens"] > 0 for row in rows)
     assert sum(row["kind"] == "chunk_scoring_retry" for row in rows) == 1
     assert {row["id"] for row in rows} == {"sample"}
     assert len(rows) == len(agent.sent)
@@ -216,6 +222,47 @@ def test_unavailable_context_uses_server_validation_and_full_document():
     document = Corpus().get("law")
     assert context.score_large_document(document, step=1, call_id="get_legal_rule") is document
     assert context.requests == []
+
+
+def test_exact_count_and_tokenizer_window_govern_prompt_acceptance():
+    class CountingChat(ScriptedChat):
+        def count_tokens(self, messages, *, tools=()):
+            return 4700, 5000
+
+    initial = [{"role": "system", "content": "Short instructions"}, {"role": "user", "content": "Short case"}]
+    agent = CountingChat(lambda *_: pytest.fail("prompt cannot fit"))
+    context = ContextController(agent, initial, TOOLS, context_window=8192)
+    with pytest.raises(ContextBudgetError, match="exceeds the context budget"):
+        context.agent_call(1, tools=TOOLS)
+    assert context.window == 5000
+
+
+def test_tokenizer_rejections_can_trigger_splitting_or_sample_failure(tmp_path):
+    class CountingChat(ScriptedChat):
+        def count_tokens(self, messages, *, tools=()):
+            if any("UNIQUE_RELEVANT_ARTICLE" in message["content"] and len(message["content"]) > 10000
+                   for message in messages):
+                raise TokenCountError("HTTP 413", overflow=True)
+            return super().count_tokens(messages, tools=tools)
+
+    def respond(payload, _):
+        chunk = payload["messages"][-1]["content"]
+        return chat_message(json.dumps({"score": 9 if "UNIQUE_RELEVANT_ARTICLE" in chunk else 1, "reason": "Điều 7"}))
+
+    initial = [{"role": "system", "content": "Hướng dẫn"}, {"role": "user", "content": "Vụ việc"}]
+    context = ContextController(CountingChat(respond), initial, TOOLS, context_window=8192, score_max_tokens=256)
+    context.append(chat_message("", tool_call("get_legal_rule", {"rule_id": "law"})))
+    selected = context.score_large_document(Corpus().get("law"), step=1, call_id="get_legal_rule")
+    assert selected["partial_document"] and "UNIQUE_RELEVANT_ARTICLE" in selected["full_content"]
+
+    class Unavailable(ScriptedChat):
+        def count_tokens(self, messages, *, tools=()):
+            raise TokenCountError("HTTP 503")
+
+    agent = Unavailable(lambda *_: pytest.fail("missing token count"))
+    result = recall("Vụ việc", Corpus(), agent, skill="Hướng dẫn", workspace_root=tmp_path / "workspaces",
+                    max_steps=3, context_window=8192)
+    assert (result["status"], result["failure_type"], result["calls"]) == ("token_count_error", "technical", [])
 
 
 def test_auxiliary_failure_records_a_complete_tool_exchange(tmp_path):

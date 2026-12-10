@@ -132,6 +132,9 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
     monkeypatch.setattr(pipeline, "start_agent_workers", track_workers)
 
     def respond(url, body):
+        if url == "/tokenize":
+            assert body["model"] == "mock" and body["tools"] == TOOLS
+            return 200, {"count": 42, "max_model_len": 524288}
         if url == "/v1/embeddings":
             embeddings.append(body)
             assert body["model"] == "served-embedder"
@@ -177,7 +180,8 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
         })
         stats = asyncio.run(pipeline.run(config))
         snapshot = json.loads((config.run_dir / "config.json").read_bytes())
-        assert snapshot["identity"]["generator"]["context_window"] == 1_048_576
+        assert snapshot["identity"]["generator"]["context_window"] == 524288
+        assert snapshot["identity"]["agent_resources"]["token_count_url"] == endpoint.removesuffix("/v1") + "/tokenize"
         assert worker_counts == [2] and len(embeddings) == 1 and len(requests) == 6
         assert stats["statuses"] == {"submitted": 2, "llm_error": 1, "no_tool_calls": 1}
         assert stats["macro_f1"] == pytest.approx(1 / 3)
@@ -193,6 +197,7 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
             trajectory = [json.loads(line) for line in stream]
         assert len(trajectory) == good["metrics"]["llm_requests"] == 3
         assert {item["id"] for item in trajectory} == {rows[0]["id"]}
+        assert all(item["prompt_tokens"] == 42 and item["token_count_source"] == "vllm_tokenize" for item in trajectory)
         trace = json.loads((config.run_dir / good["conversation"]).read_text(encoding="utf-8"))
         assert trace["messages"][-1]["tool_call_id"] == "call-submit_rules"
         assert by_id[rows[2]["id"]]["metrics"]["f1"] == 0

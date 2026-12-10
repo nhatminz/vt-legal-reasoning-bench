@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from shared.evaluation.api import RequestFailure, TRUNCATED_FINISH_REASONS, redact_json
 from shared.evaluation.context import context_overflow_message
-from shared.legal_harness.chat import TOOLS
+from shared.legal_harness.chat import TOOLS, TokenCountError
 from shared.legal_harness.context_management import (
     DEFAULT_AUXILIARY_TOKENS, AuxiliaryModelError, ContextBudgetError, ContextController,
 )
@@ -53,7 +53,7 @@ def run_task(prompt: str, database, agent, *, skill: str, workspace_root: Path, 
             print(f"Rule Recall step {step}/{max_steps} | {session.workspace.name}", file=sys.stderr, flush=True)
         try:
             assistant, request = context.agent_call(step, tools=TOOLS)
-        except (ContextBudgetError, AuxiliaryModelError) as exc:
+        except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
             status, error, failure_type = context_error_status(exc), str(exc), "technical"
             break
         except RequestFailure as exc:
@@ -77,7 +77,7 @@ def run_task(prompt: str, database, agent, *, skill: str, workspace_root: Path, 
             break
         try:
             dispatch_calls(session, tool_calls, step, agent.redaction_keys, trace, context)
-        except (ContextBudgetError, AuxiliaryModelError) as exc:
+        except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
             status, error, failure_type = context_error_status(exc), str(exc), "technical"
             break
         if session.submitted is not None:

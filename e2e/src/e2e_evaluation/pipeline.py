@@ -27,7 +27,7 @@ from shared.evaluation.workflow import bounded_map, pipelined_batches, run_log
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
 from shared.legal_harness.session import CONTEXT_COUNTERS
-from shared.legal_harness.workers import agent_identity, run_worker, start_agent_workers
+from shared.legal_harness.workers import agent_identity, preflight_tokenizer, run_worker, start_agent_workers
 
 from .agent import run_task
 from .config import E2EConfig
@@ -151,6 +151,7 @@ def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) 
             "max_step_failures": budget_failures["max_steps"], "context_overflow_failures": budget_failures["context_overflow"],
             "context_budget_failures": budget_failures["context_error"],
             "auxiliary_failures": budget_failures["auxiliary_error"],
+            "token_count_failures": budget_failures["token_count_error"],
         },
     }
 
@@ -165,6 +166,9 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
     skill = strategy_prompt(config.strategy)
     corpus = CorpusSnapshot.inspect(config.corpus_dir) if run_config.mode == "full" else None
     run_config = await resolve_contexts(run_config, judge_transport=judge_transport)
+    if corpus is not None:
+        generator = await preflight_tokenizer(config, run_config.generator, CONCLUSION_TOOLS, run_config.api_timeout)
+        run_config = replace(run_config, generator=generator)
     config = replace(config, run=run_config)
     if corpus is not None:
         extra_identity = _e2e_identity(config, corpus)

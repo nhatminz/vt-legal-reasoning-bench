@@ -28,6 +28,7 @@ class AgentSettings:
     chunk_score_max_tokens: int = DEFAULT_AUXILIARY_TOKENS
     compaction_max_tokens: int = DEFAULT_AUXILIARY_TOKENS
     save_trajectories: bool = True
+    token_count_url: str = ""
     reasoning_field: str = "omit"
     save_reasoning: bool = True
     verbosity: int = 0
@@ -37,6 +38,7 @@ class AgentSettings:
         replay_field = env.get("GENERATOR_REASONING_FIELD", "omit")
         if replay_field not in {"omit", "reasoning_content", "reasoning"}:
             raise ValueError("GENERATOR_REASONING_FIELD must be omit, reasoning_content or reasoning")
+        count_url = env.get("TOKEN_COUNT_URL", "").strip()
         return dict(
             embedding_url=api_base_url(env.get("EMBEDDING_BASE_URL", DEFAULT_EMBEDDING_URL),
                                        "EMBEDDING_BASE_URL"),
@@ -50,6 +52,7 @@ class AgentSettings:
             chunk_score_max_tokens=integer(env, "CHUNK_SCORE_MAX_TOKENS", DEFAULT_AUXILIARY_TOKENS),
             compaction_max_tokens=integer(env, "COMPACTION_MAX_TOKENS", DEFAULT_AUXILIARY_TOKENS),
             save_trajectories=flag(env, "SAVE_TRAJECTORIES", "1"),
+            token_count_url=api_base_url(count_url, "TOKEN_COUNT_URL") if count_url else "",
             reasoning_field=replay_field, save_reasoning=flag(env, "SAVE_REASONING_CONTENT", "1"),
             verbosity=integer(env, "VERBOSITY", 0, minimum=0, maximum=1),
         )

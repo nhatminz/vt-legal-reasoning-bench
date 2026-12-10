@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from shared.evaluation.api import RequestFailure, TRUNCATED_FINISH_REASONS, redact, redact_json
 from shared.evaluation.context import context_overflow_message
-from shared.legal_harness.chat import CONCLUSION_TOOLS
+from shared.legal_harness.chat import CONCLUSION_TOOLS, TokenCountError
 from shared.legal_harness.context_management import (
     DEFAULT_AUXILIARY_TOKENS, AuxiliaryModelError, ContextBudgetError, ContextController,
 )
@@ -52,7 +52,7 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
             active_tools, suffix = CONCLUSION_TOOLS, ()
         try:
             assistant, request = context.agent_call(step, tools=active_tools, suffix=suffix)
-        except (ContextBudgetError, AuxiliaryModelError) as exc:
+        except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
             status, error, failure_type = context_error_status(exc), str(exc), "technical"
             break
         except RequestFailure as exc:
@@ -82,7 +82,7 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
 
         try:
             dispatch_calls(session, tool_calls, step, keys, trace, context)
-        except (ContextBudgetError, AuxiliaryModelError) as exc:
+        except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
             status, error, failure_type = context_error_status(exc), str(exc), "technical"
             break
 

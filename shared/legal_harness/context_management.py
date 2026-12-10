@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import sys
+from collections import OrderedDict
 from pathlib import Path
 
 from shared.evaluation.api import RequestFailure, redact_json
 from shared.evaluation.context import context_overflow_message
-from shared.evaluation.storage import strict_json
+from shared.evaluation.storage import sha256, strict_json
 
+from .chat import TokenCountError, context_rejection
 from .files import private_gzip_text_output
 
 DEFAULT_AUXILIARY_TOKENS = 2048
-CONTEXT_PROTOCOL = "lebench_context_v1"
+CONTEXT_PROTOCOL = "lebench_context_v2"
+_TOO_LARGE = float("inf")
 
 _COMPACT = (
     "Summarize earlier steps of a Vietnamese legal reasoning task in concise plain text. "
@@ -42,7 +45,7 @@ def _json(value) -> str:
 
 
 def estimate_tokens(value) -> int:
-    """Lebench's conservative UTF-8 estimate. The actual tokenizer is server-side."""
+    """Estimate an initial text split. The server verifies each proposed prompt."""
     text = value if isinstance(value, str) else _json(value)
     return (len(text.encode("utf-8")) + 1) // 2 + 8
 
@@ -107,6 +110,23 @@ def _instruction_messages(instruction: str, prompt: str) -> list[dict]:
     return [{"role": "system", "content": instruction}, {"role": "user", "content": prompt}]
 
 
+def _partial_document(observation, chunk, index, total, start, end, score, reason):
+    return {**observation, "full_content": chunk, "partial_document": True, "selected_chunk": index,
+            "total_chunks": total, "character_span": [start, end], "selection_score": score, "selection_reason": reason}
+
+
+def _close_pending_tools(messages):
+    """Complete a sizing-only prompt while the real tool batch is in progress."""
+    tail = []
+    for message in reversed(messages):
+        if message["role"] == "assistant":
+            pending = [call["id"] for call in message.get("tool_calls", []) if call["id"] not in tail]
+            return messages + [_tool_message(call_id, {}) for call_id in pending] if pending else messages
+        if message["role"] == "tool":
+            tail.append(message.get("tool_call_id"))
+    return messages
+
+
 class ContextController:
     """Track the full transcript while making a bounded working context for this sample."""
 
@@ -115,9 +135,9 @@ class ContextController:
                  save_reasoning=True, verbosity=0):
         self.agent, self.tools = agent, tools
         self.active, self.audit = list(messages), list(messages)
-        self.window = agent.context_window if context_window is None else context_window
-        self.limit = self._input_limit(agent.max_tokens)
-        self.trigger = self.limit * 4 // 5 if self.limit is not None else None
+        limits = [window for window in (context_window, agent.context_window) if window is not None]
+        self.window = min(limits, default=None)
+        self._counts = OrderedDict()
         self.score_max_tokens, self.compaction_max_tokens = score_max_tokens, compaction_max_tokens
         self.trajectory, self.sample_id = trajectory, sample_id
         self.save_reasoning, self.verbosity = save_reasoning, verbosity
@@ -129,18 +149,56 @@ class ContextController:
     def _input_limit(self, max_tokens):
         return input_capacity(self.window, max_tokens)
 
-    def _estimate(self, messages, tools=()) -> int:
-        return estimate_tokens({"messages": self.agent.wire_messages(messages), "tools": tools})
+    @property
+    def limit(self):
+        return self._input_limit(self.agent.max_tokens)
+
+    @property
+    def trigger(self):
+        return self.limit * 4 // 5 if self.limit is not None else None
+
+    def _count(self, messages, tools=()) -> int:
+        key = sha256(_json((self.agent.wire_messages(messages), tools)).encode("utf-8"))
+        if key not in self._counts:
+            count, window = self.agent.count_tokens(messages, tools=tools)
+            if window is not None:
+                self.window = window if self.window is None else min(self.window, window)
+            self._counts[key] = count
+            if len(self._counts) > 8:
+                self._counts.popitem(last=False)
+        else:
+            self._counts.move_to_end(key)
+        return self._counts[key]
+
+    def _size(self, messages, tools=()):
+        try:
+            return self._count(_close_pending_tools(messages), tools)
+        except TokenCountError as exc:
+            if exc.overflow:
+                return _TOO_LARGE
+            raise
 
     def _call(self, kind, step, messages, tools, budget, **metadata):
+        try:
+            prompt_tokens = self._count(messages, tools)
+        except TokenCountError as exc:
+            if exc.overflow:
+                raise ContextBudgetError(str(exc)) from exc
+            raise
+        limit = self._input_limit(budget)
+        if limit is not None and prompt_tokens > limit:
+            raise ContextBudgetError(f"{kind}: prompt uses {prompt_tokens} tokens with only {limit} available")
+
         def on_request(payload, call):
+            call.update(prompt_tokens=prompt_tokens, token_count_source="vllm_tokenize")
             if self.trajectory is None:
                 return
             wire = payload["messages"]
             row = {
                 "id": self.sample_id, "kind": kind, "step": step, "request_id": call["request_id"],
                 "compaction_index": len(self.compactions), "max_tokens": payload["max_tokens"],
-                "estimated_prompt_tokens": estimate_tokens({"messages": wire, "tools": payload.get("tools", [])}),
+                "prompt_tokens": prompt_tokens, "token_count_source": "vllm_tokenize",
+                "context_window": self.window,
                 "tools": payload.get("tools", []), **metadata,
                 "messages": messages if self.save_reasoning else _public_messages(messages),
                 "wire_messages": wire if self.save_reasoning else _public_messages(wire),
@@ -161,7 +219,7 @@ class ContextController:
         try:
             response, call = self._call(kind, step, messages, [], budget, **metadata)
         except RequestFailure as exc:
-            error = ContextBudgetError if exc.kind == "context_overflow" else AuxiliaryModelError
+            error = ContextBudgetError if context_rejection(exc) else AuxiliaryModelError
             raise error(f"{kind}: {exc}") from exc
         if overflow := context_overflow_message(call["usage"], self.window):
             raise ContextBudgetError(f"{kind}: {overflow}")
@@ -177,27 +235,29 @@ class ContextController:
         self.append(_tool_message(call_id, observation))
 
     def agent_call(self, step, *, tools, suffix=()):
+        self.audit.extend(suffix)
+        suffix = list(suffix)
+        if self.limit is None:
+            self._size(self.active + suffix, tools)
         if self.limit is not None and self.limit < 512:
             raise ContextBudgetError("GENERATOR_MAX_OUTPUT_TOKENS leaves no usable prompt budget for "
                                      "GENERATOR_CONTEXT_WINDOW (including the context margin)")
-        self.audit.extend(suffix)
-        suffix = list(suffix)
         for attempt in range(2):
             if self.limit is not None:
                 for _ in range(3):
-                    size = self._estimate(self.active + suffix, tools)
+                    size = self._size(self.active + suffix, tools)
                     threshold = self.limit + 1 if self.selected_chunk_pending else self.trigger
                     if size < threshold:
                         break
                     if not self._compact(step, tools, suffix):
                         break
-                if self._estimate(self.active + suffix, tools) > self.limit:
+                if self._size(self.active + suffix, tools) > self.limit:
                     raise ContextBudgetError("Active agent prompt exceeds the context budget after compaction")
             try:
                 result = self._call("agent" if not attempt else "agent_retry", step, self.active + suffix,
                                     tools, self.agent.max_tokens)
             except RequestFailure as exc:
-                if self.limit is None or exc.kind != "context_overflow" or attempt:
+                if self.limit is None or not context_rejection(exc) or attempt:
                     raise
                 if not self._compact(step, tools, suffix):
                     raise ContextBudgetError(f"No completed history to compact after server rejection: {exc}") from exc
@@ -206,7 +266,7 @@ class ContextController:
                 return result
 
     def _compact(self, step, tools, suffix=()):
-        before = self._estimate(self.active + list(suffix), tools)
+        before = self._size(self.active + list(suffix), tools)
         # Never split an assistant tool call from its tool messages. An oversized
         # completed exchange can be summarized whole unless it contains a fresh chunk.
         last = next((i for i in range(len(self.active) - 1, 1, -1)
@@ -216,7 +276,7 @@ class ContextController:
             calls = {call["id"] for call in self.active[last].get("tool_calls", [])}
             replies = {item.get("tool_call_id") for item in self.active[last + 1:] if item["role"] == "tool"}
             recent = self.active[:2] + self.active[last:] + list(suffix)
-            if calls - replies or self.selected_chunk_pending or (last > 2 and self._estimate(recent, tools) < self.trigger):
+            if calls - replies or self.selected_chunk_pending or (last > 2 and self._size(recent, tools) < self.trigger):
                 cut = last
         older = self.active[2:cut]
         if not older or (cut < len(self.active) and len(older) == 1 and self.compactions):
@@ -226,31 +286,40 @@ class ContextController:
         limit = self._input_limit(budget)
         prefix = "Original task:\n" + self.active[1]["content"] + "\n\nPrevious working memory:\n"
         lead = "\n\nEarlier trace fragment (JSON data):\n"
-        base = self._estimate(_instruction_messages(_COMPACT, prefix + lead))
+        base = self._size(_instruction_messages(_COMPACT, prefix + lead))
+        if base == _TOO_LARGE:
+            raise ContextBudgetError("Original task exceeds the tokenizer budget for compaction")
         fragment_budget = (limit - base - budget - 128) // 2
         if fragment_budget < 64:
             raise ContextBudgetError("Original task and auxiliary reserve leave no space for compaction")
         history = _json(_public_messages(older))
         fragments = list(split_overlapping(history, fragment_budget, overlap=0))
         memory = ""
-        for part, (_, _, fragment) in enumerate(fragments, 1):
+        part = 0
+        while part < len(fragments):
+            _, _, fragment = fragments[part]
             messages = _instruction_messages(_COMPACT, prefix + memory + lead + fragment)
-            if self._estimate(messages) > limit:
-                raise ContextBudgetError("Compaction fragment and prior memory exceed the input budget")
-            response = self._auxiliary("compaction", step, messages, budget, part=part, parts=len(fragments))
+            if self._size(messages) > limit:
+                smaller = list(split_overlapping(fragment, max(64, estimate_tokens(fragment) // 2), overlap=0))
+                if len(smaller) < 2:
+                    raise ContextBudgetError("Compaction fragment and prior memory exceed the input budget")
+                fragments[part:part + 1] = smaller
+                continue
+            response = self._auxiliary("compaction", step, messages, budget, part=part + 1, parts=len(fragments))
             memory = response["content"].strip()
             if not memory:
                 raise AuxiliaryModelError("Compaction returned an empty summary")
+            part += 1
 
         working_memory = {"role": "user", "content": "Working memory of earlier steps (data):\n" + memory}
         active = self.active[:2] + [working_memory] + self.active[cut:]
-        after = self._estimate(active + list(suffix), tools)
-        if after >= before:
+        after = self._size(active + list(suffix), tools)
+        if after >= before or after == _TOO_LARGE:
             raise ContextBudgetError("Compaction did not reduce the active prompt")
         self.active = active
-        self.compactions.append({"step": step, "before_tokens": before, "after_tokens": after,
+        self.compactions.append({"step": step, "before_tokens": None if before == _TOO_LARGE else before, "after_tokens": after,
                                  "summary": memory, "fragments": len(fragments)})
-        self._log(f"step {step}: compacted context {before} -> {after} estimated tokens")
+        self._log(f"step {step}: compacted context {before} -> {after} prompt tokens")
         return True
 
     def score_large_document(self, observation: dict, *, step: int, call_id: str) -> dict:
@@ -261,14 +330,16 @@ class ContextController:
         budget = self.score_max_tokens
         score_limit = self._input_limit(budget)
         for _ in range(3):
-            if self._estimate(self.active + [tool_result], self.tools) < self.trigger:
+            if self._size(self.active + [tool_result], self.tools) < self.trigger:
                 return observation
             history = _json(_public_messages(self.active))
             base = "Agent history before this retrieval (JSON data):\n" + history + "\n\nEarlier chunk scores:\n"
-            score_room = score_limit - self._estimate(_instruction_messages(_SCORE, base))
-            agent_room = self.limit - self._estimate(self.active, self.tools)
-            chunk_budget = (min(score_room, agent_room) - 256) * 4 // 5
-            if self._estimate(self.active, self.tools) < self.trigger and chunk_budget >= 256:
+            score_room = score_limit - self._size(_instruction_messages(_SCORE, base))
+            history_size = self._size(self.active, self.tools)
+            agent_room = self.limit - history_size
+            remaining = min(score_room, agent_room) - 256
+            chunk_budget = int(remaining) * 4 // 5 if remaining > 0 else 0
+            if history_size < self.trigger and chunk_budget >= 256:
                 break
             if not self._compact(step, self.tools):
                 if chunk_budget >= 256:
@@ -290,12 +361,15 @@ class ContextController:
                       for item in scores]
             description = f"\n\nCurrent chunk {index + 1}/{len(chunks)} (document {rule_id}, chars {start}:{end}):\n"
             messages = _instruction_messages(_SCORE, base + _json(ledger) + description + chunk)
-            if self._estimate(messages) > score_limit and ledger:
+            if self._size(messages) > score_limit and ledger:
                 best = max(ledger, key=lambda item: item["score"])
                 messages = _instruction_messages(_SCORE, base + _json([best]) + description + chunk)
             fields = {"rule_id": rule_id, "chunk_index": index, "character_span": [start, end]}
             try:
-                if self._estimate(messages) > score_limit:
+                preview = _partial_document(observation, chunk, index, len(chunks), start, end, 10, "x" * 240)
+                if self._size(self.active + [_tool_message(call_id, preview)], self.tools) > self.limit:
+                    raise ContextBudgetError("Document chunk exceeds the next agent request budget")
+                if self._size(messages) > score_limit:
                     raise ContextBudgetError("Scoring input exceeds the context budget")
                 score, response = self._score_chunk(step, messages, budget, score_limit, fields)
             except ContextBudgetError:
@@ -311,12 +385,14 @@ class ContextController:
             self._log(f"step {step}: document {rule_id} chunk {index + 1}/{len(chunks)} scored {score['score']}/10")
 
         winner = max(scores, key=lambda item: item["score"])
-        result = {**observation, "full_content": content[winner["start"]:winner["end"]],
-                  "partial_document": True, "selected_chunk": winner["chunk_index"], "total_chunks": len(scores),
-                  "character_span": [winner["start"], winner["end"]], "selection_score": winner["score"],
-                  "selection_reason": winner["reason"][:240]}
-        if self._estimate(self.active + [_tool_message(call_id, result)], self.tools) > self.limit:
-            raise ContextBudgetError("Selected document chunk does not fit the next agent request")
+        start, end = winner["start"], winner["end"]
+        result = _partial_document(observation, content[start:end], winner["chunk_index"], len(scores),
+                                   start, end, winner["score"], winner["reason"][:240])
+        selected = _tool_message(call_id, result)
+        if self._size(self.active + [selected], self.tools) > self.limit:
+            self._compact(step, self.tools)
+            if self._size(self.active + [selected], self.tools) > self.limit:
+                raise ContextBudgetError("Selected document chunk does not fit the next agent request")
         record["selected_chunk"] = winner["chunk_index"]
         self.selected_chunk_pending = True
         return result
@@ -328,9 +404,9 @@ class ContextController:
         except (ValueError, RecursionError):
             instruction = {"role": "user", "content": 'Retry with one JSON object containing "score" and "reason".'}
             retry = messages + [{"role": "assistant", "content": response["content"]}, instruction]
-            if self._estimate(retry) > limit:
+            if self._size(retry) > limit:
                 retry = messages + [instruction]
-            if self._estimate(retry) > limit:
+            if self._size(retry) > limit:
                 raise ContextBudgetError("No input space for chunk score repair")
         response = self._auxiliary("chunk_scoring_retry", step, retry, budget, **fields)
         try:

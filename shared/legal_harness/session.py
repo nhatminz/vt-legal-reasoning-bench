@@ -8,6 +8,7 @@ from collections import Counter
 from shared.evaluation.api import RequestFailure, TOKEN_FIELDS, redact
 from shared.evaluation.storage import strict_json
 
+from .chat import TokenCountError
 from .context_management import AuxiliaryModelError, ContextBudgetError
 from .harness import tool_metrics
 
@@ -38,7 +39,7 @@ def dispatch_calls(session, calls, step, keys, trace, context) -> None:
         if action == "get_legal_rule":
             try:
                 observation = context.score_large_document(observation, step=step, call_id=call["id"])
-            except (ContextBudgetError, AuxiliaryModelError) as exc:
+            except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
                 failure = {"error": redact(str(exc), keys), "error_type": context_error_status(exc)}
                 _record_tool(trace, context, step, call, failure, started)
                 for skipped in calls[index + 1:]:
@@ -54,6 +55,8 @@ def _record_tool(trace, context, step, call, observation, started):
 
 
 def context_error_status(exc):
+    if isinstance(exc, TokenCountError):
+        return "token_count_error"
     return "context_error" if isinstance(exc, ContextBudgetError) else "auxiliary_error"
 
 

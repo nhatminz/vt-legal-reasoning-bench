@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import defaultdict
 from contextlib import ExitStack
+from dataclasses import replace
 from pathlib import Path
 
 from tqdm import tqdm
@@ -18,7 +19,7 @@ from shared.evaluation.workflow import bounded_map, run_log
 from shared.legal_harness.chat import TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
 from shared.legal_harness.session import CONTEXT_COUNTERS
-from shared.legal_harness.workers import agent_identity, run_worker, start_agent_workers
+from shared.legal_harness.workers import agent_identity, preflight_tokenizer, run_worker, start_agent_workers
 
 from .agent import run_task, system_prompt
 from .config import TASK_NAME, RecallConfig
@@ -27,7 +28,8 @@ from .results import EVALUATION_METRIC, aggregate, update_result_scores
 
 RESULTS = "rule_recall_results.jsonl"
 _TECHNICAL_STATUSES = {
-    "llm_error", "context_overflow", "context_error", "auxiliary_error", "runtime_error", "error", "no_finish_reason",
+    "llm_error", "context_overflow", "context_error", "auxiliary_error", "token_count_error",
+    "runtime_error", "error", "no_finish_reason",
 }
 
 
@@ -186,6 +188,8 @@ async def run(config: RecallConfig) -> dict:
     if config.mode == "full":
         corpus = CorpusSnapshot.inspect(config.corpus_dir)
         config = await resolve_contexts(config)
+        generator = await preflight_tokenizer(config, config.generator, TOOLS, config.api_timeout)
+        config = replace(config, generator=generator)
         agent = agent_identity(config, corpus, config, TOOLS)
     identity = {
         "task": TASK_NAME, "run_id": config.run_id, "mode": config.mode, "input_sha256": digest,

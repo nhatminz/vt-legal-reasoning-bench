@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import multiprocessing
 import shlex
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
+from dataclasses import replace
 from importlib.util import find_spec
 
 from shared.evaluation.storage import canonical_hash
 
-from .chat import ChatClient
+from .chat import ChatClient, TokenCountError, tokenizer_url
 from .context_management import CONTEXT_PROTOCOL, input_capacity
 from .manager import CorpusManager
 
@@ -19,6 +21,19 @@ _worker_database = None
 _worker_client = None
 _worker_task = None
 _worker_options = None
+
+
+async def preflight_tokenizer(config, generator, tools, timeout):
+    client = ChatClient(generator.base_url, generator.model, api_key=generator.api_key,
+                        extra_body=generator.parameters, timeout=min(timeout, 5), max_retries=0,
+                        token_count_url=config.token_count_url, reasoning_field=config.reasoning_field)
+    messages = [{"role": "user", "content": "Tokenizer preflight"}]
+    try:
+        _, maximum = await asyncio.to_thread(client.count_tokens, messages, tools=tools)
+    except TokenCountError as exc:
+        raise ValueError(f"{exc}. Expose vLLM /tokenize or set TOKEN_COUNT_URL to a compatible tokenizer.") from exc
+    limits = [window for window in (generator.context_window, maximum) if window is not None]
+    return replace(generator, context_window=min(limits, default=None))
 
 
 def agent_identity(config, corpus, run, tools) -> dict:
@@ -40,6 +55,7 @@ def agent_identity(config, corpus, run, tools) -> dict:
                             "generator_concurrency": run.generator.concurrency, "batch_size": run.batch_size,
                             "max_steps": config.max_steps, "context_window": config.context_window,
                             "context_protocol": CONTEXT_PROTOCOL, "chunk_score_max_tokens": config.chunk_score_max_tokens,
+                            "token_count_url": tokenizer_url(run.generator.base_url, config.token_count_url),
                             "compaction_max_tokens": config.compaction_max_tokens,
                             "save_trajectories": config.save_trajectories,
                             "reasoning_field": config.reasoning_field, "save_reasoning_content": config.save_reasoning},
@@ -73,6 +89,7 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
         "base_url": endpoint.base_url, "model": endpoint.model, "api_key": endpoint.api_key,
         "timeout": run.api_timeout, "max_tokens": endpoint.max_output_tokens, "extra_body": endpoint.parameters,
         "context_window": endpoint.context_window,
+        "token_count_url": config.token_count_url,
         "max_retries": run.api_max_retries, "backoff": run.retry_backoff, "reasoning_field": config.reasoning_field,
         "redaction_keys": (config.embedding_key, *redaction_keys),
     }

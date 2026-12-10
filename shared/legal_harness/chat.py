@@ -3,7 +3,7 @@
 import json
 from uuid import uuid4
 
-from shared.evaluation.api import completion_message, response_usage
+from shared.evaluation.api import RequestFailure, completion_message, response_usage
 from shared.evaluation.config import REQUEST_FIELDS, api_base_url
 from shared.evaluation.context import output_token_budget
 
@@ -36,6 +36,28 @@ def _native_tool(spec):
 
 TOOLS = [_native_tool(spec) for spec in TOOL_SPECS]
 CONCLUSION_TOOLS = [tool for tool in TOOLS if tool['function']['name'] in CONCLUSION_TOOL_NAMES]
+
+_TOKENIZE_FIELDS = (
+    "chat_template_kwargs", "chat_template", "mm_processor_kwargs", "add_generation_prompt",
+    "continue_final_message", "add_special_tokens",
+)
+
+
+class TokenCountError(RuntimeError):
+    def __init__(self, message: str, *, overflow: bool = False):
+        super().__init__(message)
+        self.overflow = overflow
+
+
+def tokenizer_url(base_url: str, override: str = "") -> str:
+    base = api_base_url(base_url, "GENERATOR_BASE_URL")
+    return api_base_url(override, "TOKEN_COUNT_URL") if override else base.removesuffix("/v1") + "/tokenize"
+
+
+def context_rejection(exc: RequestFailure) -> bool:
+    detail = str(exc).casefold()
+    return (exc.kind == "context_overflow" or exc.calls[-1].get("status_code") == 413
+            or "request entity too large" in detail or "payload too large" in detail)
 
 
 def assistant_message(raw):
@@ -87,7 +109,8 @@ def assistant_message(raw):
 
 class ChatClient:
     def __init__(self, base_url, model, api_key="EMPTY", timeout=600, max_tokens=4096, extra_body=None,
-                 max_retries=3, backoff=2, reasoning_field="omit", redaction_keys=(), context_window=None):
+                 max_retries=3, backoff=2, reasoning_field="omit", redaction_keys=(), context_window=None,
+                 token_count_url=""):
         if extra_body is None:
             extra_body = {}
         if not isinstance(extra_body, dict):
@@ -97,6 +120,7 @@ class ChatClient:
         if reasoning_field not in {"omit", "reasoning_content", "reasoning"}:
             raise ValueError("Invalid assistant reasoning replay field")
         self.url = api_base_url(base_url, "GENERATOR_BASE_URL") + "/chat/completions"
+        self.token_count_url = tokenizer_url(base_url, token_count_url)
         self.model, self.api_key = model, api_key
         self.timeout, self.max_tokens = timeout, max_tokens
         self.context_window = context_window
@@ -113,6 +137,30 @@ class ChatClient:
                 wire[self.reasoning_field] = message.get("reasoning_content", "")
             wire_messages.append(wire)
         return wire_messages
+
+    def count_tokens(self, messages, *, tools=()) -> tuple[int, int | None]:
+        payload = {"model": self.model, "messages": self.wire_messages(messages), "add_generation_prompt": True}
+        if tools:
+            payload["tools"] = tools
+        payload.update({key: self.extra_body[key] for key in _TOKENIZE_FIELDS if key in self.extra_body})
+        if payload.get("continue_final_message") and "add_generation_prompt" not in self.extra_body:
+            payload["add_generation_prompt"] = False
+
+        def validate(envelope, _call):
+            count = envelope.get("count") if isinstance(envelope, dict) else None
+            if type(count) is not int or count < 0:
+                raise ValueError("Tokenizer response must include a nonnegative integer count")
+            maximum = envelope.get("max_model_len")
+            return count, maximum if type(maximum) is int and maximum > 0 else None
+
+        try:
+            result, _ = post_json(
+                self.token_count_url, payload, api_key=self.api_key, timeout=self.timeout, max_retries=self.max_retries,
+                backoff=self.backoff, validate=validate, keys=self.redaction_keys,
+            )
+        except RequestFailure as exc:
+            raise TokenCountError(f"Tokenizer at {self.token_count_url}: {exc}", overflow=context_rejection(exc)) from exc
+        return result
 
     def complete(self, messages, *, tools=TOOLS, max_tokens=None, on_request=None):
         budget = self.max_tokens if max_tokens is None else max_tokens

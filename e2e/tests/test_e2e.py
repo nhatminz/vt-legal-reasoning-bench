@@ -24,6 +24,7 @@ from shared.legal_harness.chat import CONCLUSION_TOOLS, ChatClient, assistant_me
 from shared.legal_harness.corpus import CorpusSnapshot
 from shared.legal_harness.embedding import APIEmbedder
 from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession
+from shared.legal_harness.workers import preflight_tokenizer
 from shared.legal_harness.hf_database import HFDocumentDatabase
 
 GOLD = "GOLD_ONLY"
@@ -149,6 +150,9 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline, "_start_workers", count_starts)
 
     def respond(request_path, body):
+        if request_path == "/tokenize":
+            assert body.get("tools") in (None, CONCLUSION_TOOLS)
+            return 200, {"count": 67, "max_model_len": 1048576}
         if request_path == "/v1/embeddings":
             embedding_bodies.append(body)
             assert body == {"model": "fixture-embedder", "input": ["query: Nghĩa vụ trả nợ"], "encoding_format": "float"}
@@ -251,6 +255,7 @@ def test_shared_faiss_worker_loop_free_irac_and_rejudge(tmp_path, monkeypatch):
             trajectory = [json.loads(line) for line in stream]
         assert {row["id"] for row in trajectory} == {sources[0]["doc_name"]}
         assert trajectory[-1]["tools"] == []
+        assert all(row["prompt_tokens"] == 67 and row["token_count_source"] == "vllm_tokenize" for row in trajectory)
         traces = [json.loads(p.read_text()) for p in (config.run_dir / "conversations").glob("*/*.json")]
         assert sorted(trace["status"] for trace in traces) == ["answered", "answered", "output_budget_failure"]
         assert sum((config.run_dir / trace["workspace"] / "notes.txt").is_file() for trace in traces) == 2
@@ -355,7 +360,10 @@ def test_notes_are_private_and_submit_cannot_dispatch(tmp_path):
      "max_steps"),
 ])
 def test_final_turn_failures_are_not_generations(tmp_path, result, status):
-    def respond(_, payload):
+    def respond(request_path, payload):
+        if request_path == "/tokenize":
+            assert "tools" not in payload
+            return 200, {"count": 26, "max_model_len": 4096}
         assert "tools" not in payload
         assert payload["messages"][-1] == {"role": "user", "content": FINALIZATION_INSTRUCTION}
         return 200, result
@@ -406,6 +414,45 @@ def test_native_chat_refits_output_to_context_and_keeps_tool_payload():
     assert requests[1] == {**requests[0], "max_tokens": 2144}
     assert calls[0]["retry_max_tokens"] == calls[1]["max_tokens"] == 2144
     assert snapshots == [(request, call["request_id"]) for request, call in zip(requests, calls)]
+
+
+def test_tokenizer_override_uses_chat_wire_messages_and_rendering_fields():
+    requests = {}
+
+    def respond(path, body):
+        requests[path] = body
+        if path == "/internal/tokenize":
+            return 200, {"count": 193, "max_model_len": 10000}
+        assert path == "/v1/chat/completions"
+        return 200, completion(FINAL)
+
+    messages = [{"role": "user", "content": "Tình tiết."},
+                {"role": "assistant", "content": "Nhận định.", "reasoning_content": HIDDEN}]
+    render_settings = {"chat_template_kwargs": {"enable_thinking": True}, "add_generation_prompt": False}
+    with mock_server(respond) as url:
+        agent = ChatClient(url, "fixture", reasoning_field="reasoning", extra_body={**render_settings, "temperature": 0},
+                           token_count_url=url.removesuffix("/v1") + "/internal/tokenize")
+        assert agent.count_tokens(messages, tools=CONCLUSION_TOOLS) == (193, 10000)
+        agent.complete(messages, tools=CONCLUSION_TOOLS)
+    chat = requests["/v1/chat/completions"]
+    tokenize = requests["/internal/tokenize"]
+    assert tokenize == {"messages": chat["messages"], "tools": chat["tools"], "model": chat["model"], **render_settings}
+    assert tokenize["messages"][-1]["reasoning"] == HIDDEN
+
+
+@pytest.mark.parametrize(("status", "response", "error"), [
+    (404, {"error": "route unavailable"}, "HTTP 404"),
+    (200, {"count": True}, "nonnegative integer count"),
+])
+def test_tokenizer_preflight_stops_on_unavailable_or_invalid_endpoint(status, response, error):
+    def respond(path, _):
+        assert path == "/tokenize"
+        return status, response
+
+    with mock_server(respond) as url:
+        config = E2EConfig.from_env({"GENERATOR_BASE_URL": url, "GENERATOR_CONTEXT_WINDOW": "500000"})
+        with pytest.raises(ValueError, match=error + ".*TOKEN_COUNT_URL"):
+            asyncio.run(preflight_tokenizer(config, config.run.generator, CONCLUSION_TOOLS, 5))
 
 
 def test_dataset_schema_is_shared_and_e2e_rejects_rendered_input(tmp_path):

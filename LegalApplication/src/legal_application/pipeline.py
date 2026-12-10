@@ -1,103 +1,124 @@
+from __future__ import annotations
+
+import asyncio
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
+from shared.evaluation.api import TOKEN_FIELDS, EvaluationClient
 from shared.evaluation.config import JudgeRunConfig
+from shared.evaluation.context import resolve_contexts
 from shared.evaluation.judging import JudgeProtocol
 from shared.evaluation.storage import implementation_hash, sha256
 from shared.evaluation.text_pipeline import run_text
 
+from .config import ApplicationConfig, load_config
 from .data import canonical_category, read_dataset
-from .prompts import prompt_text, rubric_generator_messages, rubric_judge_messages
-from .scoring import (
-    IMRS_METRIC, JUDGE_VALIDATION_PROTOCOL, RUBRIC_JUDGE_SCHEMA, parse_evaluation, repair_parser, restore_evaluation,
-)
-
-_LOCAL_EVIDENCE_METHODS = ("unicode_whitespace", "formatting", "latex_unicode", "fuzzy_alignment")
-_REPAIR_RETRY_ERRORS = frozenset({
-    "invalid_judge_json", "invalid_judge_schema", "invalid_judge_evidence",
-    "empty_answer", "incomplete_response", "output_budget_failure",
-})
+from .indexed_judge import judge_schema
+from .prompts import EVIDENCE_REPAIR, indexed_judge_messages, prompt_text, rubric_generator_messages
+from .recovery import PROGRESS, Progress, parse_indexed_evaluation, restore_evaluation
+from .scoring import IMRS_METRIC, JUDGE_VALIDATION_PROTOCOL
 
 
-def load_config(env=None) -> JudgeRunConfig:
-    return JudgeRunConfig.from_env("LegalApplication", "rule_application_latest.jsonl", env)
-
-
-def _recovery_summary(journal, summary: dict) -> dict:
-    sample_counts = dict.fromkeys(("without_recovery", "unicode_whitespace", "formatting",
-                                   "fuzzy_alignment", "json_syntax", "judge_repair"), 0)
-    evidence_counts = Counter(dict.fromkeys((*_LOCAL_EVIDENCE_METHODS, "judge_repair"), 0))
-    calls, json_successes = {}, set()
-    for name, row in journal.evaluations.items():
-        attempts = row["evidence_recovery"]["attempts"]
-        requests = row["metadata"]["calls"]
-        calls.update((call["request_id"], (name, call)) for call in requests)
-        if attempts[-1].get("json_control_offsets"):
-            json_successes.add(requests[-1]["request_id"])
-        if row["score_components"]["application_score"] is None:
-            continue
-        methods = Counter()
-        for attempt in attempts:
-            recovered_in_repair = Counter(
-                (event["criterion_id"], event["recovered_evidence"])
-                for event in attempt["events"] if event["method"] == "judge_repair"
-            )
-            methods["judge_repair"] += sum(recovered_in_repair.values())
-            for event in attempt["events"]:
-                method = event["method"]
-                if method in _LOCAL_EVIDENCE_METHODS:
-                    key = event["criterion_id"], event["recovered_evidence"]
-                    if recovered_in_repair[key]:
-                        recovered_in_repair[key] -= 1
-                    else:
-                        methods[method] += 1
-        evidence_counts.update(methods)
-        if any(call.get("error_type") in _REPAIR_RETRY_ERRORS for call in requests):
-            category = "judge_repair"
-        elif methods["fuzzy_alignment"]:
-            category = "fuzzy_alignment"
-        elif methods["formatting"] or methods["latex_unicode"]:
-            category = "formatting"
-        elif methods["unicode_whitespace"]:
-            category = "unicode_whitespace"
-        elif attempts[-1].get("json_control_offsets"):
-            category = "json_syntax"
+def _recovery_summary(journal, summary: dict, progress: Progress | None) -> dict:
+    grouped = dict.fromkeys(("full", "targeted", "individual", "secondary", "no_rubric"), 0)
+    for row in journal.evaluations.values():
+        if row["score_components"]["application_score"] is not None:
+            attempts = row["evidence_recovery"]["attempts"]
+            grouped[attempts[-1]["phase"]] += 1
         else:
-            category = "without_recovery"
-        sample_counts[category] += 1
+            grouped["no_rubric"] += 1
+
+    calls = {}
+    for row in journal.evaluations.values():
+        calls.update((call["request_id"], call) for call in row["metadata"]["calls"])
     for row in journal.errors:
         if row["stage"] == "evaluation":
-            calls.update((call["request_id"], (row["doc_name"], call)) for call in row["calls"])
-    failed = {row["doc_name"] for row in summary["failures"] if row["stage"] == "evaluation"}
-    unresolved, json_failed = set(), 0
-    for request_id, (name, call) in calls.items():
-        kind = call.get("error_type")
-        if kind == "invalid_judge_evidence" and name in failed:
-            unresolved.add(name)
-        if kind == "invalid_judge_json":
-            json_failed += 1
-        if call.get("validation_recovery", {}).get("json_control_offsets"):
-            json_successes.add(request_id)
-    return {"evidence_recovery": {
-        "scored_samples_by_recovery": sample_counts, "accepted_excerpt_events": evidence_counts,
-        "samples_with_unresolved_evidence": len(unresolved),
-        "judge_responses_with_json_syntax_repair": len(json_successes),
-        "judge_responses_with_invalid_json": json_failed,
-    }}
+            calls.update((call["request_id"], call) for call in row["calls"])
+    if progress is not None:
+        for name in progress.history:
+            calls.update((call["request_id"], call) for call in progress.calls(name))
+
+    technical_review = [row["doc_name"] for row in summary["failures"] if row["error_type"] == "unresolved_criteria"]
+    unresolved = {}
+    validated = set()
+    for name in technical_review:
+        records = [row for row in journal.errors if row["doc_name"] == name
+                   and row.get("error_type") == "unresolved_criteria"]
+        unresolved[name] = records[-1]["metadata"]["unresolved_criteria"]
+    if progress is not None:
+        for name, records in progress.history.items():
+            validated.update((name, criterion) for row in records
+                             for criterion in row["calls"][-1]["imrs_attempt"]["accepted"])
+    else:
+        for name, row in journal.evaluations.items():
+            validated.update((name, criterion) for attempt in row["evidence_recovery"]["attempts"]
+                             for criterion in attempt["accepted"])
+
+    return {
+        "evaluation_configuration": {**summary["evaluation_configuration"],
+                                     "criterion_recovery": journal.identity["criterion_recovery"]},
+        "api_calls_by_stage": {**summary["api_calls_by_stage"], "evaluation": len(calls)},
+        "token_usage": {**summary["token_usage"], "evaluation": {
+            key: sum(call.get("usage", {}).get(key, 0) for call in calls.values()) for key in TOKEN_FIELDS}},
+        "api_latency_seconds": {**summary["api_latency_seconds"], "evaluation":
+                                sum(call.get("latency_seconds", 0) for call in calls.values())},
+        "evidence_recovery": {
+            "scored_samples_by_recovery": {key: value for key, value in grouped.items() if key != "no_rubric"},
+            "samples_without_rubric": grouped["no_rubric"],
+            "validated_criterion_count": len(validated),
+            "samples_requiring_technical_review": technical_review,
+            "unresolved_criteria": unresolved,
+            "validation_errors_by_type": dict(Counter(
+                error["kind"] for call in calls.values() for error in call.get("imrs_attempt", {}).get("errors", [])
+            )),
+        },
+    }
 
 
-async def run(config: JudgeRunConfig, *, generator_transport=None, judge_transport=None) -> dict:
+async def run(config: JudgeRunConfig, *, generator_transport=None, judge_transport=None,
+              secondary_judge_transport=None) -> dict:
+    if not isinstance(config, ApplicationConfig):
+        config = ApplicationConfig(**vars(config), targeted_retries=min(2, config.judge_json_retries))
     samples, digest, manifest = read_dataset(config.input_path)
+    if config.secondary_judge is not None:
+        resolved = await resolve_contexts(replace(config, generator=None, judge=config.secondary_judge),
+                                          judge_transport=secondary_judge_transport)
+        config = replace(config, secondary_judge=resolved.judge)
+    progress = None
+
+    async def prepare_evaluator(stack, journal, primary):
+        nonlocal progress
+        progress = Progress(journal)
+        secondary = None
+        semaphore = None
+        if config.secondary_judge is not None:
+            primary.keys += (config.secondary_judge.api_key,)
+            secondary = await stack.enter_async_context(EvaluationClient(
+                journal.config, config.secondary_judge, "evaluation", journal.logger, secondary_judge_transport,
+            ))
+            semaphore = asyncio.Semaphore(config.secondary_judge.concurrency)
+
+        async def evaluate(sample):
+            await progress.evaluate(sample, primary, secondary, journal.config, semaphore)
+
+        return evaluate
+
+    # The template and implementation identify the schema family. Each request
+    # records its own schema hash after substituting the exact sample's IDs.
+    template = judge_schema(["I1_C1"], {}, ["E1"])
+    protocol = JudgeProtocol(template, "imrs_evidence_ids", indexed_judge_messages, parse_indexed_evaluation,
+                             replay=restore_evaluation)
     return await run_text(
-        config, samples, digest, generator_messages=rubric_generator_messages,
-        judge=JudgeProtocol(RUBRIC_JUDGE_SCHEMA, "judge", rubric_judge_messages, parse_evaluation,
-                            repair_parser, replay=restore_evaluation),
+        config, samples, digest, generator_messages=rubric_generator_messages, judge=protocol,
         prompts={"generator": sha256(prompt_text("generator_system").encode("utf-8")),
-                 "judge": sha256(prompt_text("judge_system").encode("utf-8"))},
+                 "judge": sha256((prompt_text("judge_system") + "\n" + EVIDENCE_REPAIR).encode("utf-8"))},
         implementation=implementation_hash(Path(__file__).parent),
         metric=IMRS_METRIC, score_field="application_score", main_score="application_score",
         category_of=lambda sample: canonical_category(sample.identity["category"]),
-        additional_identity={"rubric_manifest_sha256": manifest, "judge_validation_protocol": JUDGE_VALIDATION_PROTOCOL},
+        additional_identity={"rubric_manifest_sha256": manifest, "judge_validation_protocol": JUDGE_VALIDATION_PROTOCOL,
+                             "criterion_recovery": config.recovery_identity()},
         generator_transport=generator_transport, judge_transport=judge_transport,
-        summary_telemetry=_recovery_summary,
+        summary_telemetry=lambda journal, summary: _recovery_summary(journal, summary, progress),
+        prepare_evaluator=prepare_evaluator, extra_journals=(PROGRESS,),
     )
