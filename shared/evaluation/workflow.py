@@ -28,22 +28,35 @@ async def bounded_map(items: list, concurrency: int, process) -> None:
     await _run_together(worker() for _ in range(min(concurrency, len(items))))
 
 
-async def pipelined_batches(items: list, batch_size: int, generate_batch, judge_batch) -> None:
-    """Process stages concurrently, with at most one completed batch queued for judging."""
-    ready = asyncio.Queue(maxsize=1)
+async def pipelined_samples(pending: list, saved: list, *, generator_concurrency: int,
+                            judge_concurrency: int, queue_size: int, generate, judge) -> None:
+    """Queue each successful generation as soon as its checkpoint is available."""
+    if not pending:
+        await bounded_map(saved, judge_concurrency, judge)
+        return
 
-    async def generate():
-        for start in range(0, len(items), batch_size):
-            batch = items[start:start + batch_size]
-            await generate_batch(batch)
-            await ready.put(batch)
-        await ready.put(None)
+    ready = asyncio.Queue(maxsize=queue_size)
+    worker_count = min(judge_concurrency, len(pending) + len(saved))
+    end = object()
 
-    async def judge():
-        while (batch := await ready.get()) is not None:
-            await judge_batch(batch)
+    async def generate_one(sample):
+        if await generate(sample):
+            await ready.put(sample)
 
-    await _run_together((generate(), judge()))
+    async def enqueue_saved():
+        for sample in saved:
+            await ready.put(sample)
+
+    async def feed():
+        await _run_together((enqueue_saved(), bounded_map(pending, generator_concurrency, generate_one)))
+        for _ in range(worker_count):
+            await ready.put(end)
+
+    async def judge_worker():
+        while (sample := await ready.get()) is not end:
+            await judge(sample)
+
+    await _run_together((feed(), *(judge_worker() for _ in range(worker_count))))
 
 
 @contextmanager

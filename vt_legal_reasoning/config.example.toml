@@ -28,7 +28,7 @@
 # EXPECTED_COUNT = 524
 # GENERATOR_MAX_OUTPUT_TOKENS = 65536
 # GENERATOR_CONCURRENCY = 30
-# BATCH_SIZE = 30
+# BATCH_SIZE = 30  # Nhịp cập nhật summary theo số mẫu xử lý.
 # SAVE_REASONING_CONTENT = false
 # API_TIMEOUT_SECONDS = 1800
 # GENERATION_JSONL = "/path/to/generations.jsonl"  # Với MODE = "score-only".
@@ -39,7 +39,7 @@
 # OUTPUT_DIR = "/path/to/outputs/recall"
 # GENERATOR_MAX_OUTPUT_TOKENS = 131072
 # GENERATOR_CONCURRENCY = 100
-# BATCH_SIZE = 100
+# BATCH_SIZE = 100  # Nhịp cập nhật summary theo số mẫu xử lý.
 # WORKERS = 100
 # MAX_STEPS = 64
 # CHUNK_SCORE_MAX_TOKENS = 2048
@@ -57,6 +57,7 @@
 # JUDGE_BASE_URL = "http://172.29.62.173:8000/v1"
 # MAX_OUTPUT_TOKENS = 65536  # Alias cũ đặt ngân sách cho cả Generator và Judge.
 # JUDGE_CONCURRENCY = 30
+# BATCH_SIZE = 30  # Số mẫu tối đa trong hàng đợi chờ Judge.
 # GENERATION_JSONL = "/path/to/generations.jsonl"  # Với MODE = "judge-only".
 # JUDGE_TARGETED_RETRIES = 2
 # JUDGE_CRITERION_ATTEMPTS = 1
@@ -69,6 +70,7 @@
 # JUDGE_BASE_URL = "http://172.29.116.48:8000/v1"
 # JUDGE_MAX_OUTPUT_TOKENS = 65536
 # JUDGE_CONCURRENCY = 30
+# BATCH_SIZE = 30  # Số mẫu tối đa trong hàng đợi chờ Judge.
 
 [e2e]
 # Cấu hình dùng chung cho Free và IRAC.
@@ -86,7 +88,7 @@
 # JUDGE_EXTRA_BODY = ''  # JSON object nếu cần truyền tùy chọn của endpoint.
 # JUDGE_MAX_OUTPUT_TOKENS = 131072
 # JUDGE_CONCURRENCY = 100
-# BATCH_SIZE = 100
+# BATCH_SIZE = 100  # Số mẫu tối đa trong hàng đợi chờ Judge.
 # WORKERS = 100
 # SEARCH_THREADS = 1
 # MAX_STEPS = 64

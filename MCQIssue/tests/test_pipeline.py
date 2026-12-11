@@ -233,26 +233,32 @@ def test_api_key_is_removed_from_persisted_provider_data(setup_run):
 @pytest.mark.parametrize(("limit", "batch_size", "concurrency", "selected_count"), [
     ("8", 3, 2, 8), ("all", 2, 5, 11), ("2000", 4, 3, 11),
 ])
-def test_limit_batch_concurrency(setup_run, limit, batch_size, concurrency, selected_count):
+def test_limit_and_continuous_concurrency(setup_run, limit, batch_size, concurrency, selected_count):
     config = setup_run([sample(i) for i in range(11)], LIMIT=limit, BATCH_SIZE=str(batch_size),
                        GENERATOR_CONCURRENCY=str(concurrency))
-    started, completed, active = [], set(), set()
+    started, active = [], set()
     peak = 0
+    refilled = asyncio.Event()
+    refill_index = max(batch_size, concurrency)
 
     async def handler(request):
         nonlocal peak
         index = request_index(request)
-        assert set(range(index // batch_size * batch_size)).issubset(completed)
         started.append(index)
         active.add(index)
         peak = max(peak, len(active))
-        await asyncio.sleep(0.002)
+        if index == 0:
+            await asyncio.wait_for(refilled.wait(), timeout=3)
+        else:
+            if index == refill_index:
+                assert 0 in active
+                refilled.set()
+            await asyncio.sleep(0.002)
         active.remove(index)
-        completed.add(index)
         return completion()
 
     summary = execute(config, handler)
-    assert sorted(started) == list(range(selected_count)) and peak == min(batch_size, concurrency)
+    assert sorted(started) == list(range(selected_count)) and peak == concurrency
     assert summary["score_denominator"] == selected_count
     assert summary["evaluation_scope"] == ("full_dataset" if selected_count == 11 else "subset")
 

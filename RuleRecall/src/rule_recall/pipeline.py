@@ -144,7 +144,7 @@ async def _execute(config, samples, results, agent, skill, fingerprint, summariz
     pending = [sample for name, sample in samples.items() if name not in results or _technical_failure(results[name])]
     if not pending:
         return
-    worker_count = min(config.workers, config.generator.concurrency, config.batch_size, len(pending))
+    worker_count = min(config.workers, config.generator.concurrency, len(pending))
     folders = ("workspaces", "conversations", "trajectories") if config.save_trajectories else ("workspaces", "conversations")
     for name in folders:
         folder = config.run_dir / name
@@ -156,18 +156,21 @@ async def _execute(config, samples, results, agent, skill, fingerprint, summariz
         pool = start_agent_workers(stack, config, config, agent["embedding"]["model"], skill, worker_count, run_task)
         bar = stack.enter_context(tqdm(total=len(samples), initial=len(samples) - len(pending),
                                        desc="Rule Recall", unit="case", dynamic_ncols=True, disable=None))
+        completed = 0
 
         async def evaluate(sample):
+            nonlocal completed
             attempt = await asyncio.wrap_future(pool.submit(run_worker, sample.prompt, sample.id))
             _save_attempt(config, sample, attempt, results, fingerprint)
             result = results[sample.id]
             logger.info("Case id=%r status=%s f1=%s tools=%d", sample.id, result["status"],
                         result["metrics"].get("f1"), result["metrics"]["tool_calls"])
             bar.update()
+            completed += 1
+            if completed % config.batch_size == 0:
+                summarize("running")
 
-        for start in range(0, len(pending), config.batch_size):
-            await bounded_map(pending[start:start + config.batch_size], worker_count, evaluate)
-            summarize("running")
+        await bounded_map(pending, worker_count, evaluate)
 
 
 async def run(config: RecallConfig) -> dict:

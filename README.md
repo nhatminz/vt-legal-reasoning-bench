@@ -95,7 +95,7 @@ Các mặc định trên lấy từ cấu hình tham chiếu hoặc là địa c
 - Với Judge của E2E, runner mặc định bật thinking với effort `75` (`xhigh`). Đặt `JUDGE_THINKING_MODE=default` để dùng mặc định endpoint hoặc `JUDGE_REASONING_EFFORT` để chọn mức khác. DeepSeek V4 trên vLLM hỗ trợ `on`, `off`, `low`, `high`, `xhigh`, `max` và effort từ 1–100. Qwen3 hỗ trợ `qwen3_on` và `qwen3_off` với effort trống. Khi dùng `JUDGE_EXTRA_BODY` để điều khiển thinking, để trống hai biến thinking của Judge.
 - `GENERATOR_MAX_OUTPUT_TOKENS` của E2E và Rule Recall và `JUDGE_MAX_OUTPUT_TOKENS` của E2E mặc định là 131072 token (128k) mỗi request. Các task còn lại dùng mặc định 65536 token.
 - `JUDGE_RESPONSE_FORMAT` mặc định là `json_schema`. Dùng `json_object` hoặc `none` nếu đó là dạng endpoint hỗ trợ. Cả ba chế độ đều kiểm tra cục bộ. `JUDGE_JSON_RETRIES` mặc định là `5`, tương ứng tối đa sáu lượt trả kết quả có cấu trúc cho Legal Conclusion và E2E, tính cả lượt đầu. Rule Application dùng các giới hạn riêng theo từng bước phục hồi mô tả bên dưới. Có thể ghi đè qua TOML hoặc biến môi trường. Retry HTTP dùng chính sách riêng.
-- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. Với Rule Recall và E2E, `BATCH_SIZE`, `GENERATOR_CONCURRENCY` và `WORKERS` mặc định là 100. Để chạy trên 100 mẫu đồng thời, tăng cả ba biến. Generation lấy giới hạn nhỏ nhất trong ba biến và số mẫu còn lại. E2E mặc định `JUDGE_CONCURRENCY=100`. Các task còn lại dùng batch và concurrency mặc định 30. Có thể override từng biến độc lập với `LIMIT`.
+- `API_TIMEOUT_SECONDS`, `API_MAX_RETRIES` và `RETRY_BACKOFF_SECONDS` điều khiển mỗi lời gọi. `GENERATOR_CONCURRENCY` giới hạn số mẫu đang sinh và `JUDGE_CONCURRENCY` giới hạn số mẫu đang chấm. Với Rule Recall và E2E, generation còn chịu giới hạn `WORKERS`. Các giá trị mặc định là 100 cho Rule Recall và E2E, 30 cho các task còn lại. `BATCH_SIZE` điều khiển nhịp ghi summary và sức chứa hàng đợi chờ Judge ở task có Judge. Có thể override từng biến độc lập với `LIMIT`.
 
 ### Context theo endpoint
 
@@ -123,7 +123,7 @@ GENERATOR_CONTEXT_WINDOW=auto JUDGE_CONTEXT_WINDOW=auto vt-legal-reasoning --tas
 
 Các script `.sh` vẫn dùng được từ checkout, ví dụ `LIMIT=10 bash scripts/evaluate.sh issue`. Chúng nạp source từ checkout và chọn Python theo thứ tự `PYTHON_BIN`, `VIRTUAL_ENV/bin/python`, `.venv/bin/python` của checkout, rồi `python3` trên `PATH`.
 
-Application, Conclusion và E2E ghi checkpoint của từng câu trả lời. Khi một batch đã sinh xong, Judge chấm batch đó trong lúc Generator xử lý batch tiếp theo. Hàng đợi giữ tối đa một batch chờ chấm và tạo backpressure khi Judge chậm hơn. Nếu cả hai vai trò dùng chung backend, các request từ hai pha có thể chạy đồng thời trên backend đó.
+Runner cấp mẫu mới ngay khi có slot trống. Với Application, Conclusion và E2E, mỗi câu trả lời đã ghi checkpoint được đưa vào hàng đợi Judge ngay. Hàng đợi chứa tối đa `BATCH_SIZE` mẫu chưa vào Judge. Khi hàng đợi đầy, Generator chờ có chỗ trước khi lấy thêm mẫu. Với `judge-only`, Judge lấy trực tiếp từ các generation đã lưu và lấp slot trống theo `JUDGE_CONCURRENCY`. Nếu Generator và Judge dùng chung backend, các request của hai vai trò có thể chạy đồng thời trên backend đó.
 
 ## Rule Recall
 

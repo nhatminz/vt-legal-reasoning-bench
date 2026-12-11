@@ -19,11 +19,11 @@ from legal_conclusion_evaluation.scoring import CMDRS_METRIC, JUDGE_VALIDATION_P
 from shared.evaluation.api import EvaluationClient, RequestFailure, TOKEN_FIELDS
 from shared.evaluation.context import log_contexts, resolve_contexts
 from shared.evaluation.journal import JudgeJournal, check_expected_count, make_snapshot, read_source
-from shared.evaluation.judging import evaluate_sample
+from shared.evaluation.judging import evaluate_sample, stream_evaluation
 from shared.evaluation.storage import (
     atomic_json, canonical_hash, file_hash, implementation_hash, prepare_run, read_object, run_lock, sha256,
 )
-from shared.evaluation.workflow import bounded_map, pipelined_batches, run_log
+from shared.evaluation.workflow import run_log
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
 from shared.legal_harness.session import CONTEXT_COUNTERS
@@ -233,10 +233,8 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
 async def _execute(config, journal, identity, skill, protocol, summarize, judge_transport):
     run_config = config.run
     targets = list(journal.samples.values())
-    needs_agent = run_config.mode == "full" and len(journal.generations) < len(targets)
-    worker_count = (
-        min(config.workers, run_config.generator.concurrency, run_config.batch_size) if needs_agent else 0
-    )
+    missing = len(targets) - len(journal.generations)
+    worker_count = min(config.workers, run_config.generator.concurrency, missing) if run_config.mode == "full" else 0
     with ExitStack() as stack:
         pool = _start_workers(stack, config, identity, skill, worker_count) if worker_count else None
         gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="E2E agent",
@@ -257,14 +255,4 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
                 judge_bar.set_postfix(saved=len(journal.evaluations), refresh=False)
                 judge_bar.update()
 
-            async def generate_batch(batch):
-                if pool is not None:
-                    await bounded_map([sample for sample in batch if sample.doc_name not in journal.generations],
-                                      worker_count, generate)
-
-            async def judge_batch(batch):
-                await bounded_map([sample for sample in batch if sample.doc_name in journal.generations
-                                   and sample.doc_name not in journal.evaluations], run_config.judge.concurrency, evaluate)
-                summarize("running")
-
-            await pipelined_batches(targets, run_config.batch_size, generate_batch, judge_batch)
+            await stream_evaluation(journal, generate, evaluate, summarize, generator_concurrency=worker_count)

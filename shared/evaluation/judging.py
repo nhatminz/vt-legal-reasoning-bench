@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .api import EvaluationClient, RequestFailure
+from .workflow import pipelined_samples
 
 
 @dataclass(frozen=True)
@@ -29,3 +30,32 @@ async def evaluate_sample(sample, journal, client: EvaluationClient, protocol: J
         journal.save_failure(sample, "evaluation", exc)
     else:
         journal.save_evaluation(sample, parsed, raw, calls)
+
+
+async def stream_evaluation(journal, generate, evaluate, summarize, *, generator_concurrency: int) -> None:
+    config = journal.config
+    saved, pending = [], []
+    for name, sample in journal.samples.items():
+        if name in journal.evaluations:
+            continue
+        if name in journal.generations:
+            saved.append(sample)
+        elif generator_concurrency:
+            pending.append(sample)
+
+    async def generate_one(sample):
+        await generate(sample)
+        return sample.doc_name in journal.generations
+
+    completed = 0
+
+    async def evaluate_one(sample):
+        nonlocal completed
+        await evaluate(sample)
+        completed += 1
+        if completed % config.batch_size == 0:
+            summarize("running")
+
+    await pipelined_samples(pending, saved, generator_concurrency=generator_concurrency,
+                            judge_concurrency=config.judge.concurrency, queue_size=config.batch_size,
+                            generate=generate_one, judge=evaluate_one)

@@ -60,7 +60,7 @@ def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
     async def measure(role):
         active[role] += 1
         peak[role] = max(peak[role], active[role])
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.03 if role == "judge" else 0.01)
         active[role] -= 1
 
     async def generator(request):
@@ -155,7 +155,7 @@ def test_conclusion_rejudge_rejects_tampered_final_answer(tmp_path):
                         judge_transport=httpx.MockTransport(lambda _: pytest.fail("Source validation must precede API"))))
 
 
-def test_conclusion_overlaps_batches_and_uses_independent_server_contexts(tmp_path):
+def test_conclusion_overlaps_stages_and_uses_independent_server_contexts(tmp_path):
     path = tmp_path / "input.jsonl"
     atomic_jsonl(path, [case(0), case(1)])
     config = load_config({
@@ -209,7 +209,9 @@ def test_conclusion_overlaps_batches_and_uses_independent_server_contexts(tmp_pa
         result = await run(config, generator_transport=httpx.MockTransport(generator),
                            judge_transport=httpx.MockTransport(judge))
         assert sorted(metadata) == ["gen", "judge"]
-        assert judge_bodies[1] == {**judge_bodies[0], "max_tokens": 22144}
+        first, retry = [body for body in judge_bodies if
+                        json.loads(body["messages"][-1]["content"])["input"]["facts_clean"] == "Vụ việc 0."]
+        assert retry == {**first, "max_tokens": 22144}
         return result
 
     result = asyncio.run(execute())
@@ -217,6 +219,67 @@ def test_conclusion_overlaps_batches_and_uses_independent_server_contexts(tmp_pa
     identity = json.loads((config.run_dir / "config.json").read_bytes())["identity"]
     assert identity["generator"]["context_window"] == 1_048_576
     assert identity["judge"]["context_window"] == 262144
+
+
+def test_generation_and_judge_refill_behind_slow_samples_including_judge_only(tmp_path):
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [case(index) for index in range(4)])
+    config = load_config({
+        "INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "out"), "RUN_ID": "stream",
+        "BATCH_SIZE": "2", "GENERATOR_CONCURRENCY": "2", "JUDGE_CONCURRENCY": "2",
+        "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_CONTEXT_WINDOW": "262144", "API_MAX_RETRIES": "0",
+    })
+
+    async def execute():
+        last_judge_started = asyncio.Event()
+        slow_generator_completed = asyncio.Event()
+        slow_judge_started = asyncio.Event()
+        slow_saved_judge_started = asyncio.Event()
+        saved_refilled = asyncio.Event()
+
+        def facts(request):
+            return json.loads(json.loads(request.content)["messages"][-1]["content"])
+
+        async def generator(request):
+            message = facts(request)
+            if message["facts_clean"] == "Vụ việc 0.":
+                await asyncio.wait_for(last_judge_started.wait(), timeout=3)
+                slow_generator_completed.set()
+            return completion("Bên vay phải trả tiền.")
+
+        async def judge(request):
+            message = facts(request)["input"]["facts_clean"]
+            if message == "Vụ việc 1.":
+                assert not slow_generator_completed.is_set()
+                slow_judge_started.set()
+                await asyncio.wait_for(last_judge_started.wait(), timeout=3)
+            elif message == "Vụ việc 3.":
+                await asyncio.wait_for(slow_judge_started.wait(), timeout=3)
+                assert not slow_generator_completed.is_set()
+                last_judge_started.set()
+            return completion(labels(2))
+
+        result = await run(config, generator_transport=httpx.MockTransport(generator),
+                           judge_transport=httpx.MockTransport(judge))
+        assert result["score_complete"]
+        source = config.run_dir / "generations.jsonl"
+        rejudge = replace(config, mode="judge-only", run_id="rejudge", generation_path=source, generator=None)
+
+        async def saved_judge(request):
+            message = facts(request)["input"]["facts_clean"]
+            if message == "Vụ việc 0.":
+                slow_saved_judge_started.set()
+                await asyncio.wait_for(saved_refilled.wait(), timeout=3)
+            elif message == "Vụ việc 2.":
+                await asyncio.wait_for(slow_saved_judge_started.wait(), timeout=3)
+                saved_refilled.set()
+            return completion(labels(2))
+
+        no_generator = httpx.MockTransport(lambda _: pytest.fail("judge-only called Generator"))
+        return await run(rejudge, generator_transport=no_generator, judge_transport=httpx.MockTransport(saved_judge))
+
+    result = asyncio.run(execute())
+    assert result["score_complete"] and result["api_calls_by_stage"] == {"generation": 0, "evaluation": 4}
 
 
 def test_validate_only_rejects_incomplete_utf8_beyond_limit(tmp_path):

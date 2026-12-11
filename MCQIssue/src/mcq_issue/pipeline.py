@@ -13,7 +13,7 @@ from .config import Config
 from .data import Sample, read_dataset
 from .journal import CONFIG, LOCK, LOG, GenerationSource, RunJournal, make_snapshot, read_source
 from shared.evaluation.storage import prepare_run, run_lock, sha256
-from shared.evaluation.workflow import run_log
+from shared.evaluation.workflow import bounded_map, run_log
 
 
 async def _summary_heartbeat(journal: RunJournal) -> None:
@@ -60,24 +60,11 @@ async def _run_workers(client: ChatClient, journal: RunJournal, config: Config) 
             processed += 1
             show_progress()
             bar.update()
-
-        async def worker(batch) -> None:
-            for sample in batch:
-                await process(sample)
+            if (processed - len(completed)) % config.batch_size == 0:
+                journal.summarize("running")
 
         show_progress()
-        for start in range(0, len(pending), config.batch_size):
-            batch = pending[start:start + config.batch_size]
-            shared = iter(batch)
-            tasks = [asyncio.create_task(worker(shared)) for _ in range(min(len(batch), config.concurrency))]
-            try:
-                await asyncio.gather(*tasks)
-            except BaseException:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-            journal.summarize("running")
+        await bounded_map(pending, config.concurrency, process)
         bar.refresh()
 
 

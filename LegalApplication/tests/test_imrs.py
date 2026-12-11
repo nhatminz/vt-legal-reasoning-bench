@@ -319,12 +319,12 @@ def test_imrs_full_partial_resume_and_rejudge(tmp_path):
     assert summary["unscored_doc_names"] == ["judge-failure", "truncated"]
     assert summary["counts"]["evaluated"] == 2 and summary["counts"]["pending"] == 0
     assert "outcome_accuracy" not in summary
-    assert judge_calls == ["first", "first", "review", "judge-failure", "judge-failure"]
+    assert sorted(judge_calls) == ["first", "first", "judge-failure", "judge-failure", "review"]
     assert path.read_bytes() == original
 
     source = config.run_dir / "generations.jsonl"
     saved, _ = read_hashed_jsonl(source)
-    assert [row["doc_name"] for row in saved] == ["first", "review", "judge-failure"]
+    assert {row["doc_name"] for row in saved} == {"first", "review", "judge-failure"}
     errors, _ = read_hashed_jsonl(config.run_dir / "errors.jsonl")
     assert any(row["error_type"] == "output_budget_failure" for row in errors if row["status"] == "failed")
 

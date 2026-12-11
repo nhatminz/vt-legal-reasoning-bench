@@ -8,16 +8,16 @@ from tqdm import tqdm
 from .api import EvaluationClient, RequestFailure
 from .context import log_contexts, resolve_contexts
 from .journal import JudgeJournal, check_expected_count, make_snapshot, read_source
-from .judging import JudgeProtocol, evaluate_sample
+from .judging import JudgeProtocol, evaluate_sample, stream_evaluation
 from .storage import atomic_jsonl, file_hash, prepare_run, run_lock
-from .workflow import bounded_map, pipelined_batches, run_log
+from .workflow import run_log
 
 
 async def run_text(config, samples, digest: str, *, generator_messages, judge: JudgeProtocol, prompts: dict,
                    implementation: str, metric: str, score_field: str, main_score: str, category_of=None,
                    additional_identity=None, generator_transport=None, judge_transport=None, summary_telemetry=None,
                    prepare_evaluator=None, extra_journals: tuple[str, ...] = ()) -> dict:
-    """Batch text-only generation and judging for the two rubric tasks."""
+    """Stream text-only generation and judging for the two rubric tasks."""
     check_expected_count(config, len(samples))
     source = read_source(config, samples, digest)
     names = source.identity["selected_ids"] if source is not None else list(samples)
@@ -101,14 +101,5 @@ async def _execute(config, journal, generator_messages, protocol, generator_tran
             judge_bar.set_postfix(saved=len(journal.evaluations), refresh=False)
             judge_bar.update()
 
-        async def generate_batch(batch):
-            if generator is not None:
-                await bounded_map([sample for sample in batch if sample.doc_name not in journal.generations],
-                                  config.generator.concurrency, generate)
-
-        async def judge_batch(batch):
-            await bounded_map([sample for sample in batch if sample.doc_name in journal.generations
-                               and sample.doc_name not in journal.evaluations], config.judge.concurrency, evaluate)
-            summarize("running")
-
-        await pipelined_batches(targets, config.batch_size, generate_batch, judge_batch)
+        await stream_evaluation(journal, generate, evaluate, summarize,
+                                generator_concurrency=config.generator.concurrency if generator else 0)
