@@ -57,6 +57,7 @@ class Config:
     api_timeout: float
     api_max_retries: int
     retry_backoff: float
+    requests_per_minute: int = 0
 
     @property
     def run_dir(self) -> Path:
@@ -87,11 +88,13 @@ class Config:
             api_timeout=seconds(env, "API_TIMEOUT_SECONDS", 1800),
             api_max_retries=integer(env, "API_MAX_RETRIES", 3, minimum=0),
             retry_backoff=seconds(env, "RETRY_BACKOFF_SECONDS", 2, zero_allowed=True),
+            requests_per_minute=integer(env, "GENERATOR_REQUESTS_PER_MINUTE", 0, minimum=0),
         )
 
     def runtime_settings(self) -> dict:
         return {
             "expected_count": self.expected_count, "batch_size": self.batch_size,
             "generator_concurrency": self.concurrency, "api_timeout_seconds": self.api_timeout,
+            "generator_requests_per_minute": self.requests_per_minute,
             "api_max_retries": self.api_max_retries, "retry_backoff_seconds": self.retry_backoff,
         }

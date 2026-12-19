@@ -82,6 +82,9 @@ class ChatClient:
         self.endpoint = config.generator
         self.prompt = prompt
         self.logger = logger
+        self._request_interval = 60.0 / config.requests_per_minute if config.requests_per_minute else 0.0
+        self._request_lock = asyncio.Lock()
+        self._next_request_at = 0.0
         self.http = httpx.AsyncClient(
             timeout=config.api_timeout, transport=transport, trust_env=False,
             limits=httpx.Limits(max_connections=config.concurrency, max_keepalive_connections=config.concurrency),
@@ -92,6 +95,15 @@ class ChatClient:
 
     async def __aexit__(self, *_):
         await self.http.aclose()
+
+    async def _wait_for_request_slot(self) -> None:
+        if not self._request_interval:
+            return
+        async with self._request_lock:
+            delay = self._next_request_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._next_request_at = time.monotonic() + self._request_interval
 
     def _redact(self, text: str) -> str:
         key = self.endpoint.api_key
@@ -170,6 +182,7 @@ class ChatClient:
         transient_retries = 0
         adjusted = False
         while True:
+            await self._wait_for_request_slot()
             request_id = uuid4().hex
             headers = {"X-Request-ID": request_id}
             if self.endpoint.api_key:

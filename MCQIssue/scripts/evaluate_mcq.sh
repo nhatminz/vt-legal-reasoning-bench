@@ -21,9 +21,11 @@ export LIMIT="${LIMIT:-all}"
 export MODE="${MODE:-full}"
 export RUN_ID="${RUN_ID:-}"
 export RESUME="${RESUME:-0}"
-export EXPECTED_COUNT="${EXPECTED_COUNT:-524}"
+export EXPECTED_COUNT="${EXPECTED_COUNT:-8591}"
 export BATCH_SIZE="${BATCH_SIZE:-30}"
 export GENERATOR_CONCURRENCY="${GENERATOR_CONCURRENCY:-30}"
+# Giới hạn lượt gửi chat mỗi phút, tính cả retry. 0 tắt giới hạn.
+export GENERATOR_REQUESTS_PER_MINUTE="${GENERATOR_REQUESTS_PER_MINUTE:-0}"
 export GENERATION_JSONL="${GENERATION_JSONL:-}"
 
 export API_TIMEOUT_SECONDS="${API_TIMEOUT_SECONDS:-1800}"

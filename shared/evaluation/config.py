@@ -229,6 +229,7 @@ class Endpoint:
     parameters: dict
     response_format: str | None
     context_window: int | None = None
+    requests_per_minute: int = 0
 
     @classmethod
     def from_env(cls, env, role: str, task: str) -> Endpoint:
@@ -266,9 +267,11 @@ class Endpoint:
             token_key = "MAX_OUTPUT_TOKENS"
         token_default = DEFAULT_AGENT_MAX_OUTPUT_TOKENS if task in LEGAL_AGENT_TASKS else DEFAULT_MAX_OUTPUT_TOKENS
         concurrency_default = DEFAULT_AGENT_CONCURRENCY if task in LEGAL_AGENT_TASKS else DEFAULT_CONCURRENCY
+        requests_per_minute = (integer(env, "GENERATOR_REQUESTS_PER_MINUTE", 0, minimum=0)
+                               if task == "LegalApplication" and not judge else 0)
         return cls(url, model, api_key(env, role), integer(env, token_key, token_default),
                    integer(env, f"{role}_CONCURRENCY", concurrency_default),
-                   parameters, response_format, configured_context_window(env, role))
+                   parameters, response_format, configured_context_window(env, role), requests_per_minute)
 
     def request_settings(self) -> dict:
         return {"base_url": self.base_url, "model": self.model, "max_output_tokens": self.max_output_tokens,
@@ -307,8 +310,11 @@ class JudgeRunConfig:
         mode = env.get("MODE", "full")
         if mode == "rejudge":
             mode = "judge-only"
-        if mode not in {"full", "judge-only", "validate-only"}:
-            raise ValueError("MODE must be full, judge-only (rejudge) or validate-only")
+        modes = {"full", "judge-only", "validate-only"}
+        if task == "LegalApplication":
+            modes.add("generate-only")
+        if mode not in modes:
+            raise ValueError(f"MODE must be one of: {', '.join(sorted(modes))} (rejudge aliases judge-only)")
         resume = flag(env, "RESUME")
         origin = env.get("GENERATION_JSONL") if mode == "judge-only" else None
         if mode == "judge-only" and not origin:
@@ -321,8 +327,8 @@ class JudgeRunConfig:
             run_identifier(env, resume), mode, resume, limit,
             integer(env, "EXPECTED_COUNT", 1) if env.get("EXPECTED_COUNT") else None,
             integer(env, "BATCH_SIZE", DEFAULT_AGENT_BATCH_SIZE if task in LEGAL_AGENT_TASKS else DEFAULT_BATCH_SIZE),
-            Endpoint.from_env(env, "GENERATOR", task) if mode == "full" else None,
-            Endpoint.from_env(env, "JUDGE", task) if mode != "validate-only" else None,
+            Endpoint.from_env(env, "GENERATOR", task) if mode in {"full", "generate-only"} else None,
+            Endpoint.from_env(env, "JUDGE", task) if mode in {"full", "judge-only"} else None,
             seconds(env, "API_TIMEOUT_SECONDS", 600 if task == "e2e" else 1800),
             integer(env, "API_MAX_RETRIES", 3, minimum=0),
             integer(env, "JUDGE_JSON_RETRIES", 5, minimum=0),

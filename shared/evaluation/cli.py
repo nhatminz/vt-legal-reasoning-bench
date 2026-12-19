@@ -42,4 +42,6 @@ def main(load_config, run) -> int:
         print(f"Run interrupted | {config.run_dir}", file=sys.stderr)
         return summary
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if config.mode == "generate-only":
+        return 0 if summary["status"] == "completed" else 1
     return 0 if summary["status"] == "input_validated" or summary["score_complete"] else 1

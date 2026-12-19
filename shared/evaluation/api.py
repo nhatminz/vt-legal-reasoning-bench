@@ -139,6 +139,9 @@ class EvaluationClient:
         self.endpoint = endpoint
         self.stage = stage
         self.logger = logger
+        self._request_interval = 60.0 / endpoint.requests_per_minute if endpoint.requests_per_minute else 0.0
+        self._request_lock = asyncio.Lock()
+        self._next_request_at = 0.0
         self.keys = (*extra_redaction_keys,
                      *(item.api_key for item in (config.generator, config.judge) if item is not None))
         self.http = httpx.AsyncClient(
@@ -151,6 +154,15 @@ class EvaluationClient:
 
     async def __aexit__(self, *_):
         await self.http.aclose()
+
+    async def _wait_for_request_slot(self) -> None:
+        if not self._request_interval:
+            return
+        async with self._request_lock:
+            delay = self._next_request_at - time.monotonic()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            self._next_request_at = time.monotonic() + self._request_interval
 
     def _body(self, messages: list[dict], schema: dict | None, schema_name: str | None) -> dict:
         body = {
@@ -170,6 +182,7 @@ class EvaluationClient:
         attempt, transient_retries = 0, 0
         adjusted = False
         while True:
+            await self._wait_for_request_slot()
             attempt += 1
             request_id = uuid4().hex
             call = {"request_id": request_id, "stage": self.stage, "attempt": attempt,

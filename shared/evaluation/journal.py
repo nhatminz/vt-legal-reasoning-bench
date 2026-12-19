@@ -88,7 +88,7 @@ def read_source(config: JudgeRunConfig, samples, digest: str, *, strategy: str |
     mode = identity.get("mode")
     provenance = identity.get("source")
     fingerprint = None
-    if mode == "full":
+    if mode in {"full", "generate-only"}:
         fingerprint = snapshot["run_fingerprint"]
     elif mode == "judge-only" and isinstance(provenance, dict):
         fingerprint = provenance.get("generation_fingerprint")
@@ -129,6 +129,7 @@ def make_snapshot(config, digest: str, input_count: int, selected, source: Gener
         "runtime": {"input_jsonl": str(config.input_path), "output_dir": str(config.output_dir),
                     "limit": config.limit, "batch_size": config.batch_size,
                     "generator_concurrency": config.generator.concurrency if config.generator else None,
+                    "generator_requests_per_minute": config.generator.requests_per_minute if config.generator else None,
                     "judge_concurrency": config.judge.concurrency if config.judge else None},
     }
 
@@ -301,6 +302,7 @@ class JudgeJournal:
 
     def summarize(self, status: str, *, fatal_error: str | None = None, telemetry=None) -> dict:
         failures = self._active_failures()
+        generation_only = self.config.mode == "generate-only"
         scores = {name: row["score_components"][self.score_field] for name, row in self.evaluations.items()
                   if row["score_components"][self.score_field] is not None}
         review_names = {name for name, row in self.evaluations.items() if row["needs_review"]}
@@ -309,14 +311,15 @@ class JudgeJournal:
             selected = len(names)
             values = [scores[name] for name in names if name in scores]
             scored = len(values)
+            generated = sum(name in self.generations for name in names)
             evaluated = sum(name in self.evaluations for name in names)
             reviewed = sum(name in review_names for name in names)
             failed = sum(name in failures for name in names)
             score = mean(values) if values else None
             counts = {
-                "selected": selected, "generated": sum(name in self.generations for name in names),
+                "selected": selected, "generated": generated,
                 "evaluated": evaluated, "scored": scored, "needs_review": reviewed,
-                "failed": failed, "pending": selected - evaluated - failed,
+                "failed": failed, "pending": selected - (generated if generation_only else evaluated) - failed,
             }
             return {
                 "counts": counts, "selected_count": selected, "scored_count": scored, "needs_review_count": reviewed,
@@ -336,7 +339,7 @@ class JudgeJournal:
                 status = "completed_with_errors"
             elif metrics["needs_review_count"]:
                 status = "completed_with_needs_review"
-            elif metrics["score_complete"]:
+            elif metrics["score_complete"] or (generation_only and len(self.generations) == len(self.samples)):
                 status = "completed"
             else:
                 status = "incomplete"
@@ -363,7 +366,7 @@ class JudgeJournal:
                          for name in self.samples if name in failures],
             **self._api_totals(),
         }
-        if self.source is not None:
+        if self.source is not None or generation_only:
             summary["missing_generation_doc_names"] = [name for name in self.samples if name not in self.generations]
         if fatal_error:
             summary["fatal_error"] = fatal_error

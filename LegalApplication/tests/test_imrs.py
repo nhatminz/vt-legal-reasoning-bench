@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from types import SimpleNamespace
 from unicodedata import normalize
 
 import httpx
@@ -16,6 +17,7 @@ from legal_application.pipeline import load_config, run
 from legal_application.scoring import (
     IMRS_METRIC, JUDGE_VALIDATION_PROTOCOL, LabelError, evaluation_plan, parse_evaluation, score_rubric_labels,
 )
+from shared.evaluation import api
 from shared.evaluation.storage import atomic_json, atomic_jsonl, canonical_hash, read_hashed_jsonl
 
 ANSWER = "B thừa nhận khoản nợ.\n Vì vậy, B phải hoàn tất nghĩa vụ thanh toán."
@@ -355,6 +357,74 @@ def test_imrs_full_partial_resume_and_rejudge(tmp_path):
                              judge_transport=httpx.MockTransport(judge_again)))
     assert result["score_complete"] and result["application_score"] == 1
     assert source.read_bytes() == source_hash
+
+
+def test_generate_only_resume_and_portable_judge_handoff(tmp_path, monkeypatch):
+    cases = {name: audited_case(name) for name in ("first", "second")}
+    cases["second"]["input"]["facts_clean"] = "Dữ kiện mẫu thứ hai."
+    dataset = tmp_path / "input.jsonl"
+    atomic_jsonl(dataset, cases.values())
+    config = load_config({"MODE": "generate-only", "INPUT_JSONL": str(dataset),
+                          "OUTPUT_DIR": str(tmp_path / "runs"), "RUN_ID": "generate",
+                          "GENERATOR_CONCURRENCY": "2", "GENERATOR_REQUESTS_PER_MINUTE": "20",
+                          "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_BASE_URL": "unused",
+                          "API_MAX_RETRIES": "1", "RETRY_BACKOFF_SECONDS": "0"})
+    assert config.judge is None
+    clock = 100.0
+
+    async def sleep(delay):
+        nonlocal clock
+        clock += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(api, "asyncio", SimpleNamespace(Lock=asyncio.Lock, sleep=sleep))
+    calls = []
+
+    def generate(request):
+        second = "Dữ kiện mẫu thứ hai." in json.loads(request.content)["messages"][1]["content"]
+        calls.append((second, clock))
+        if second:
+            return completion(ANSWER)
+        return httpx.Response(429 if len(calls) == 1 else 503)
+
+    blocked = httpx.MockTransport(lambda _: pytest.fail("called an unused endpoint"))
+    result = asyncio.run(run(config, generator_transport=httpx.MockTransport(generate), judge_transport=blocked))
+    assert calls == [(False, 100.0), (True, 103.0), (False, 106.0)]
+    assert result["status"] == "completed_with_errors"
+    assert result["missing_generation_doc_names"] == ["first"]
+    assert result["counts"]["generated"] == result["technical_failure_count"] == 1
+    assert result["api_calls_by_stage"]["evaluation"] == 0
+
+    def resume_generate(request):
+        assert "Dữ kiện mẫu thứ hai." not in json.loads(request.content)["messages"][1]["content"]
+        return completion(ANSWER)
+
+    result = asyncio.run(run(replace(config, resume=True), generator_transport=httpx.MockTransport(resume_generate),
+                             judge_transport=blocked))
+    assert result["status"] == "completed"
+    assert result["counts"]["generated"] == 2 and result["counts"]["pending"] == 0
+    assert (config.run_dir / "evaluations.jsonl").read_bytes() == b""
+
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    (remote / dataset.name).write_bytes(dataset.read_bytes())
+    artifacts = {name: (config.run_dir / name).read_bytes() for name in ("generations.jsonl", "config.json")}
+    for name, content in artifacts.items():
+        (remote / name).write_bytes(content)
+    judge_config = load_config({"MODE": "judge-only", "INPUT_JSONL": str(remote / dataset.name),
+                                "GENERATION_JSONL": str(remote / "generations.jsonl"),
+                                "OUTPUT_DIR": str(remote / "runs"), "RUN_ID": "judge",
+                                "JUDGE_CONTEXT_WINDOW": "262144"})
+
+    def judge(request):
+        name = json.loads(json.loads(request.content)["messages"][1]["content"])["doc_name"]
+        return completion(indexed_labels(cases[name], [[2]]))
+
+    result = asyncio.run(run(judge_config, generator_transport=blocked, judge_transport=httpx.MockTransport(judge)))
+    assert result["score_complete"] and result["application_score"] == 1
+    assert result["api_calls_by_stage"] == {"generation": 0, "evaluation": 2}
+    assert all((remote / name).read_bytes() == content for name, content in artifacts.items())
 
 
 def test_targeted_repair_keeps_locked_criteria_after_invalid_json(tmp_path):

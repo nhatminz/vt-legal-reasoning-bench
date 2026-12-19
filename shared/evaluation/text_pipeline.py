@@ -10,7 +10,7 @@ from .context import log_contexts, resolve_contexts
 from .journal import JudgeJournal, check_expected_count, make_snapshot, read_source
 from .judging import JudgeProtocol, evaluate_sample, stream_evaluation
 from .storage import atomic_jsonl, file_hash, prepare_run, run_lock
-from .workflow import run_log
+from .workflow import bounded_map, run_log
 
 
 async def run_text(config, samples, digest: str, *, generator_messages, judge: JudgeProtocol, prompts: dict,
@@ -74,16 +74,12 @@ async def _execute(config, journal, generator_messages, protocol, generator_tran
             generator = await stack.enter_async_context(
                 EvaluationClient(config, config.generator, "generation", journal.logger, generator_transport),
             )
-        judge = await stack.enter_async_context(
-            EvaluationClient(config, config.judge, "evaluation", journal.logger, judge_transport),
-        )
-        evaluator = await prepare_evaluator(stack, journal, judge) if prepare_evaluator else None
         gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="Generation",
                                            position=0, unit="case", dynamic_ncols=True, disable=None)) if generator else None
-        judge_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.evaluations), desc="Judge",
-                                             position=1 if generator else 0, unit="case", dynamic_ncols=True, disable=None))
+        generated_attempts = 0
 
         async def generate(sample):
+            nonlocal generated_attempts
             try:
                 answer, _, calls = await generator.request(sample.doc_name, lambda _: generator_messages(sample))
             except RequestFailure as exc:
@@ -92,6 +88,21 @@ async def _execute(config, journal, generator_messages, protocol, generator_tran
                 journal.save_generation(sample, answer, calls)
             gen_bar.set_postfix(saved=len(journal.generations), refresh=False)
             gen_bar.update()
+            generated_attempts += 1
+            if config.mode == "generate-only" and generated_attempts % config.batch_size == 0:
+                summarize("running")
+
+        if config.mode == "generate-only":
+            pending = [sample for sample in targets if sample.doc_name not in journal.generations]
+            await bounded_map(pending, config.generator.concurrency, generate)
+            return
+
+        judge = await stack.enter_async_context(
+            EvaluationClient(config, config.judge, "evaluation", journal.logger, judge_transport),
+        )
+        evaluator = await prepare_evaluator(stack, journal, judge) if prepare_evaluator else None
+        judge_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.evaluations), desc="Judge",
+                                             position=1 if generator else 0, unit="case", dynamic_ncols=True, disable=None))
 
         async def evaluate(sample):
             if evaluator is None:

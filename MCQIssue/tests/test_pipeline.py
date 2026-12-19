@@ -3,10 +3,12 @@ import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+import mcq_issue.api as api
 import mcq_issue.pipeline as pipeline
 from mcq_issue.api import retry_after_seconds
 from mcq_issue.config import Config
@@ -170,6 +172,29 @@ def test_retry_after_http_date():
     when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=30), usegmt=True)
     assert 28 < retry_after_seconds(when) <= 30
     assert retry_after_seconds("invalid") == retry_after_seconds("nan") == retry_after_seconds("-5") == 0
+
+
+def test_request_rate_is_shared_by_workers_and_retries(setup_run, monkeypatch):
+    config = setup_run([sample(0), sample(1)], GENERATOR_CONCURRENCY="2", GENERATOR_REQUESTS_PER_MINUTE="20")
+    clock = 100.0
+
+    async def sleep(delay):
+        nonlocal clock
+        clock += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(api, "asyncio", SimpleNamespace(Lock=asyncio.Lock, sleep=sleep))
+    calls = []
+
+    def handler(request):
+        calls.append((request_index(request), clock))
+        return httpx.Response(429) if len(calls) == 1 else completion()
+
+    summary = execute(config, handler)
+    assert summary["score_complete"] and summary["api_retries"] == 1
+    assert summary["evaluation_configuration"]["runtime"]["generator_requests_per_minute"] == 20
+    assert calls == [(0, 100.0), (1, 103.0), (0, 106.0)]
 
 
 @pytest.mark.parametrize(("response", "kind"), [
