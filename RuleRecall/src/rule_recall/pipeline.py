@@ -205,7 +205,8 @@ async def run(config: RecallConfig) -> dict:
     }
     fingerprint = canonical_hash(identity)
     snapshot = {"identity": identity, "run_fingerprint": fingerprint, "created_at": now(),
-                "runtime": {"input_file": str(input_path), "output_dir": str(config.output_dir), "input_count": count}}
+                "runtime": {"input_file": str(input_path), "output_dir": str(config.output_dir), "input_count": count,
+                            "generator_requests_per_minute": config.generator.requests_per_minute if config.generator else None}}
     source_files = (config.source_path,) if config.source_path is not None else ()
     prepare_run(config, protected=(config.corpus_dir,), extra_files=(RESULTS,), source_files=source_files)
     with run_lock(config.run_dir / ".run.lock"), run_log(config.run_dir / "run.log", TASK_NAME) as logger:

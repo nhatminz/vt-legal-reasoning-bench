@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 
 from shared.evaluation.storage import strict_json
 
-PARSER_VERSION = "1"
+PARSER_VERSION = "2"
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
 NON_ANSWER_FINISH_REASONS = frozenset({"content_filter", "tool_calls", "function_call"})
 
 _LABEL = re.compile(r"[A-Za-z]")
 _LABEL_LIST = re.compile(r"[A-Za-z](?:\s*[,;|/]\s*[A-Za-z])*")
-_MARKER = re.compile(r"(?:Final answer|Answer|Đáp án cuối cùng|Đáp án)[ \t]*:[ \t]*(.*)", re.IGNORECASE)
+_MARKER = re.compile(r"(?:Final answer|Answer|Đáp án cuối cùng|Đáp án)[ \t]*:[ \t]*(.*)", re.IGNORECASE | re.DOTALL)
 _TRACE = re.compile(r"<(/?)(think|analysis|reasoning)>", re.IGNORECASE)
 _FENCE = re.compile(r"(`{3,}|~{3,})(.*)")
+_JSON_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\]]')
+_JSON_DELIMITERS = {"{": "}", "[": "]"}
+_INLINE_OBJECT = re.compile(r'(?<=[.!?…])[ \t]+(?=\{[ \t]*(?:"answer"[ \t]*:|$))')
+_JSON_STRATEGIES = frozenset({"json_object", "json_array", "markdown_json"})
 
 
 @dataclass(frozen=True)
@@ -89,14 +93,40 @@ def _without_reasoning(text: str) -> str:
     return "".join(parts) + text[end:]
 
 
+def _json_block(line: str, value: str, lines: Iterator[str]) -> str:
+    """Read one whole JSON candidate, leaving nested values inside it for strict validation."""
+    block, closing = [line], []
+    while True:
+        for match in _JSON_TOKENS.finditer(value):
+            token = match[0]
+            if token.startswith('"'):
+                continue
+            if token in _JSON_DELIMITERS:
+                closing.append(_JSON_DELIMITERS[token])
+            elif not closing or closing.pop() != token:
+                return "\n".join(block)
+            if not closing:
+                return "\n".join(block)
+        value = next(lines, None)
+        if value is None:
+            return "\n".join(block)
+        block.append(value)
+
+
 def _blocks(text: str):
-    """Yield prose lines and fenced blocks without exposing their inner lines as prose."""
+    """Yield prose, whole JSON candidates and fenced blocks."""
     lines = iter(text.splitlines())
     for line in lines:
-        opening = _FENCE.fullmatch(line.strip())
+        line = line.strip()
+        opening = _FENCE.fullmatch(line)
         if not opening:
-            if line.strip():
-                yield "line", line.strip()
+            if line:
+                marker = _MARKER.fullmatch(line)
+                value = marker[1] if marker else line
+                if not marker and not value.startswith(("{", "[")) and (separator := _INLINE_OBJECT.search(line)):
+                    yield "line", line[:separator.start()]
+                    line = value = line[separator.end():]
+                yield "line", _json_block(line, value, lines) if value.startswith(("{", "[")) else line
             continue
         delimiter, language = opening.groups()
         content = []
@@ -130,32 +160,39 @@ def parse_answer(content: str | None, valid_labels: Collection[str], finish_reas
     direct = _candidate(text, valid_labels)
     if direct is not None and (direct.parse_status != "parse_error" or len(blocks) <= 1):
         return direct
-    if len(blocks) == 1 and blocks[0][0] == "json_fence":
-        body = blocks[0][1]
-        if not body.startswith(("{", "[")):
-            return _error("Markdown code fence must contain a JSON answer", "markdown_json")
-        return _candidate(body, valid_labels, "markdown_json")
-
     candidates = []
     for index, (kind, body) in enumerate(blocks):
         marker = _MARKER.fullmatch(body) if kind == "line" else None
         if marker:
+            if not marker[1] and index + 1 < len(blocks):
+                next_kind, next_body = blocks[index + 1]
+                if next_kind in {"line", "json_fence"} and next_body.startswith(("{", "[")):
+                    continue
             result = _candidate(marker[1], valid_labels, "conclusion_marker")
             candidates.append((index, result or _error("invalid conclusion marker value", "conclusion_marker")))
-        elif kind == "line" or (kind == "json_fence" and body.startswith(("{", "["))):
+        elif kind == "json_fence":
+            if body.startswith(("{", "[")):
+                candidates.append((index, _candidate(body, valid_labels, "markdown_json")))
+            elif index == len(blocks) - 1:
+                candidates.append((index, _error("Markdown code fence must contain a JSON answer", "markdown_json")))
+        elif kind == "line":
             result = _candidate(body, valid_labels)
             if result is not None:
                 candidates.append((index, result))
 
     markers = [result for _, result in candidates if result.parsing_strategy == "conclusion_marker"]
-    if markers and candidates[-1][0] == len(blocks) - 1:
+    if candidates and candidates[-1][0] == len(blocks) - 1:
+        final = candidates[-1][1]
+        strategy = "conclusion_marker" if markers else final.parsing_strategy
+        if strategy != "conclusion_marker" and strategy not in _JSON_STRATEGIES:
+            return direct or _error("no unique final answer in a supported format")
         if any(result.parse_status == "parse_error" for _, result in candidates):
             if len(candidates) == 1:
-                return markers[0]
-            return _error("response contains an invalid or ambiguous final answer", "conclusion_marker")
-        prediction = markers[0].predicted_answers
+                return final
+            return _error("response contains an invalid or ambiguous final answer", strategy)
+        prediction = final.predicted_answers
         if any(result.predicted_answers != prediction for _, result in candidates):
-            return _error("response contains conflicting final answers", "conclusion_marker")
+            return _error("response contains conflicting final answers", strategy)
         duplicates = {label for _, result in candidates for label in result.duplicate_labels}
-        return ParseResult(markers[0].parse_status, "conclusion_marker", prediction, tuple(sorted(duplicates)))
+        return ParseResult(final.parse_status, strategy, prediction, tuple(sorted(duplicates)))
     return direct or _error("no unique final answer in a supported format")

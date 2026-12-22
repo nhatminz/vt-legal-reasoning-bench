@@ -18,6 +18,16 @@ from mcq_issue.scoring import aggregate, evaluate
     ("Answer: A, C\nĐáp án cuối cùng: C, A", "conclusion_marker", ("A", "C")),
     ("<think>Answer: B\n<analysis>Answer: E</analysis></think>\nAnswer: A", "conclusion_marker", ("A",)),
     ("```text\nAnswer: B\n```\nAnswer: A", "conclusion_marker", ("A",)),
+    ('Phương án B chưa đủ căn cứ.\n{"answer": ["A", "C"]}', "json_object", ("A", "C")),
+    ('Phân tích xong. {"answer": ["A", "C"]}', "json_object", ("A", "C")),
+    ('Phân tích A và C.\n{\n  "answer": [\n    "C",\n    "A"\n  ],\n  "note": "Dấu ngoặc } và [ trong chuỗi"\n}',
+     "json_object", ("A", "C")),
+    ('Phân tích A và C.\n```json\n{\n  "answer": ["A", "C"]\n}\n```\n', "markdown_json", ("A", "C")),
+    ('Phân tích A và C.\n~~~\n["C", "A"]\n~~~', "markdown_json", ("A", "C")),
+    ('Phân tích A và C.\nĐáp án:\n```json\n{"answer": ["A", "C"]}\n```', "markdown_json", ("A", "C")),
+    ('Đáp án cuối cùng: {\n"answer": ["A", "C"]\n}', "conclusion_marker", ("A", "C")),
+    ('<think>\n{"answer": ["B"]}\n</think>\n{"answer": ["A", "C"]}', "json_object", ("A", "C")),
+    ('Answer: C, A\n{\n"answer": ["A", "C"]\n}', "conclusion_marker", ("A", "C")),
 ])
 def test_supported_formats(content, strategy, answers):
     result = parse_answer(content, "ABCDE")
@@ -34,6 +44,17 @@ def test_supported_formats(content, strategy, answers):
     'A\nC', 'Answer: A\nStill considering whether C is correct.',
     '<think>Answer: A</think>', '<think>Answer: A', '</think>Answer: A',
     '```text\nAnswer: A\n```', '```json\n{"answer": ["A"]}',
+    'Lập luận\n{"answer": ["A", "C"]}\nVẫn đang xem xét B.',
+    'Ví dụ về định dạng: {"answer": ["A", "C"]}',
+    'Lập luận\n{"answer": ["A"]}\n```json\n{"answer": ["C"]}\n```',
+    'Lập luận\n```json\n{"answer": ["A"]}\n```\n{\n"answer": ["C"]\n}',
+    'Lập luận\n{"answer": ["A"], "answer": ["C"]}',
+    'Lập luận\n{"answer": ["A", "Z"]}',
+    'Lập luận\n{\n  "answer": ["A", "C"]',
+    'Lập luận\n{"draft":\n{"answer": ["A", "C"]}',
+    'Lập luận\n```json\n{"answer": ["A", "C"]}\n',
+    'Lập luận\n<analysis>\n{"answer": ["A", "C"]}\n</analysis>',
+    'Lập luận\n```text\n{"answer": ["A", "C"]}\n```',
 ])
 def test_rejects_invalid_or_ambiguous_outputs(content):
     result = parse_answer(content, "ABCDE")
@@ -50,6 +71,18 @@ def test_duplicate_empty_and_budget_statuses():
         assert parse_answer(content, "ABC").parse_status == "empty_prediction"
     truncated = parse_answer('{"answer":["A"]}', "ABC", "length")
     assert truncated.parse_status == "output_budget_failure" and truncated.predicted_answers == ()
+
+
+def test_terminal_json_applies_label_validation_and_finish_status():
+    content = 'Phân tích.\n{"answer": ["c", "A", "a"]}'
+    result = parse_answer(content, "ABC", "stop")
+    assert result.predicted_answers == ("A", "C") and result.duplicate_labels == ("A",)
+    invalid = parse_answer(content, "AB", "stop")
+    assert invalid.parse_status == "parse_error" and invalid.duplicate_labels == ("A",)
+    assert parse_answer('Phân tích.\n{"answer": []}', "ABC").parse_status == "empty_prediction"
+    for finish in ("length", "max_tokens", "max_output_tokens"):
+        truncated = parse_answer(content, "ABC", finish)
+        assert truncated.parse_status == "output_budget_failure" and truncated.predicted_answers == ()
 
 
 @pytest.mark.parametrize(("content", "expected"), [

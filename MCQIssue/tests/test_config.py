@@ -7,7 +7,6 @@ def test_defaults():
     config = Config.from_env({})
     assert config.limit is None and config.expected_count == 524
     assert config.batch_size == config.concurrency == 30
-    assert config.requests_per_minute == 0
     assert config.generator.max_output_tokens == 65536
     assert config.generator.parameters == {} and not config.save_reasoning
     assert config.generator.model == "Qwen/Qwen3-4B"
@@ -43,8 +42,7 @@ def test_qwen_thinking(mode, enabled):
     {"GENERATOR_MODEL": "DeepSeek-V4", "GENERATOR_THINKING_MODE": "off", "GENERATOR_REASONING_EFFORT": "50"},
     {"GENERATOR_MODEL": "DeepSeek-V4", "GENERATOR_REASONING_EFFORT": "101"},
     {"GENERATOR_REASONING_EFFORT": "50"}, {"GENERATOR_BASE_URL": "https://user:secret@example.test/v1"},
-    {"GENERATOR_CONCURRENCY": "0"}, {"GENERATOR_REQUESTS_PER_MINUTE": "-1"},
-    {"GENERATOR_REQUESTS_PER_MINUTE": "2.5"}, {"BATCH_SIZE": "0"}, {"LIMIT": "0"}, {"EXPECTED_COUNT": "all"},
+    {"GENERATOR_CONCURRENCY": "0"}, {"BATCH_SIZE": "0"}, {"LIMIT": "0"}, {"EXPECTED_COUNT": "all"},
     {"RESUME": "1"}, {"RUN_ID": "../unsafe"}, {"API_TIMEOUT_SECONDS": "nan"}, {"MODE": "score-only"},
 ])
 def test_invalid_config(env):

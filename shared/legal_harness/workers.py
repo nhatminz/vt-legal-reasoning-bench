@@ -6,6 +6,7 @@ import asyncio
 import multiprocessing
 import shlex
 import sys
+import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import ExitStack
 from dataclasses import replace
@@ -23,10 +24,28 @@ _worker_task = None
 _worker_options = None
 
 
+class RequestPacer:
+    def __init__(self, context, requests_per_minute: int):
+        self.interval = 60.0 / requests_per_minute
+        self.next_start = context.Value("d", 0.0)
+
+    def wait(self) -> None:
+        with self.next_start.get_lock():
+            delay = self.next_start.value - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            self.next_start.value = time.monotonic() + self.interval
+
+
 async def preflight_tokenizer(config, generator, tools, timeout):
+    if config.token_count_mode == "estimate":
+        if generator.context_window is None:
+            raise ValueError("Set GENERATOR_CONTEXT_WINDOW when using TOKEN_COUNT_MODE=estimate without model context metadata")
+        return generator
     client = ChatClient(generator.base_url, generator.model, api_key=generator.api_key,
                         extra_body=generator.parameters, timeout=min(timeout, 5), max_retries=0,
-                        token_count_url=config.token_count_url, reasoning_field=config.reasoning_field)
+                        token_count_url=config.token_count_url, token_count_key=config.token_count_key,
+                        reasoning_field=config.reasoning_field)
     messages = [{"role": "user", "content": "Tokenizer preflight"}]
     try:
         _, maximum = await asyncio.to_thread(client.count_tokens, messages, tools=tools)
@@ -55,7 +74,9 @@ def agent_identity(config, corpus, run, tools) -> dict:
                             "generator_concurrency": run.generator.concurrency, "batch_size": run.batch_size,
                             "max_steps": config.max_steps, "context_window": config.context_window,
                             "context_protocol": CONTEXT_PROTOCOL, "chunk_score_max_tokens": config.chunk_score_max_tokens,
-                            "token_count_url": tokenizer_url(run.generator.base_url, config.token_count_url),
+                            "token_count_mode": config.token_count_mode,
+                            "token_count_url": tokenizer_url(run.generator.base_url, config.token_count_url)
+                            if config.token_count_mode == "tokenizer" else None,
                             "compaction_max_tokens": config.compaction_max_tokens,
                             "save_trajectories": config.save_trajectories,
                             "reasoning_field": config.reasoning_field, "save_reasoning_content": config.save_reasoning},
@@ -81,6 +102,7 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
                          f"{shlex.quote(sys.executable)} -m pip install 'faiss-cpu>=1.7.4,<2'")
     endpoint = run.generator
     context = multiprocessing.get_context("spawn")
+    pacer = RequestPacer(context, endpoint.requests_per_minute) if endpoint.requests_per_minute else None
     manager = stack.enter_context(CorpusManager(ctx=context))
     embedding = {"base_url": config.embedding_url, "model": embedding_model, "api_key": config.embedding_key,
                  "timeout": config.embedding_timeout, "max_retries": run.api_max_retries, "backoff": run.retry_backoff}
@@ -90,6 +112,9 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
         "timeout": run.api_timeout, "max_tokens": endpoint.max_output_tokens, "extra_body": endpoint.parameters,
         "context_window": endpoint.context_window,
         "token_count_url": config.token_count_url,
+        "token_count_key": config.token_count_key,
+        "token_count_mode": config.token_count_mode,
+        "wait_for_request": pacer.wait if pacer is not None else None,
         "max_retries": run.api_max_retries, "backoff": run.retry_backoff, "reasoning_field": config.reasoning_field,
         "redaction_keys": (config.embedding_key, *redaction_keys),
     }

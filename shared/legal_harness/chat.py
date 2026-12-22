@@ -110,7 +110,7 @@ def assistant_message(raw):
 class ChatClient:
     def __init__(self, base_url, model, api_key="EMPTY", timeout=600, max_tokens=4096, extra_body=None,
                  max_retries=3, backoff=2, reasoning_field="omit", redaction_keys=(), context_window=None,
-                 token_count_url=""):
+                 token_count_url="", token_count_key=None, wait_for_request=None, token_count_mode="tokenizer"):
         if extra_body is None:
             extra_body = {}
         if not isinstance(extra_body, dict):
@@ -122,12 +122,15 @@ class ChatClient:
         self.url = api_base_url(base_url, "GENERATOR_BASE_URL") + "/chat/completions"
         self.token_count_url = tokenizer_url(base_url, token_count_url)
         self.model, self.api_key = model, api_key
+        self.token_count_key = api_key if token_count_key is None else token_count_key
+        self.token_count_source = "estimated_utf8" if token_count_mode == "estimate" else "vllm_tokenize"
+        self.wait_for_request = wait_for_request
         self.timeout, self.max_tokens = timeout, max_tokens
         self.context_window = context_window
         self.extra_body = dict(extra_body)
         self.max_retries, self.backoff = max_retries, backoff
         self.reasoning_field = reasoning_field
-        self.redaction_keys = (*redaction_keys, api_key)
+        self.redaction_keys = (*redaction_keys, api_key, self.token_count_key)
 
     def wire_messages(self, messages):
         wire_messages = []
@@ -145,6 +148,10 @@ class ChatClient:
         payload.update({key: self.extra_body[key] for key in _TOKENIZE_FIELDS if key in self.extra_body})
         if payload.get("continue_final_message") and "add_generation_prompt" not in self.extra_body:
             payload["add_generation_prompt"] = False
+        if self.token_count_source == "estimated_utf8":
+            wire = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            # Count UTF-8 bytes and leave room for provider-specific prompt formatting.
+            return len(wire) + 256, None
 
         def validate(envelope, _call):
             count = envelope.get("count") if isinstance(envelope, dict) else None
@@ -155,7 +162,7 @@ class ChatClient:
 
         try:
             result, _ = post_json(
-                self.token_count_url, payload, api_key=self.api_key, timeout=self.timeout, max_retries=self.max_retries,
+                self.token_count_url, payload, api_key=self.token_count_key, timeout=self.timeout, max_retries=self.max_retries,
                 backoff=self.backoff, validate=validate, keys=self.redaction_keys,
             )
         except RequestFailure as exc:
@@ -185,4 +192,4 @@ class ChatClient:
 
         return post_json(self.url, payload, api_key=self.api_key, timeout=self.timeout, max_retries=self.max_retries,
                          backoff=self.backoff, validate=validate, keys=self.redaction_keys,
-                         context_window=self.context_window, on_request=on_request)
+                         context_window=self.context_window, on_request=on_request, before_request=self.wait_for_request)

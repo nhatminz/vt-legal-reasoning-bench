@@ -29,6 +29,8 @@ class AgentSettings:
     compaction_max_tokens: int = DEFAULT_AUXILIARY_TOKENS
     save_trajectories: bool = True
     token_count_url: str = ""
+    token_count_key: str | None = field(default=None, repr=False)
+    token_count_mode: str = "tokenizer"
     reasoning_field: str = "omit"
     save_reasoning: bool = True
     verbosity: int = 0
@@ -39,6 +41,9 @@ class AgentSettings:
         if replay_field not in {"omit", "reasoning_content", "reasoning"}:
             raise ValueError("GENERATOR_REASONING_FIELD must be omit, reasoning_content or reasoning")
         count_url = env.get("TOKEN_COUNT_URL", "").strip()
+        count_mode = env.get("TOKEN_COUNT_MODE", "tokenizer").strip()
+        if count_mode not in {"tokenizer", "estimate"}:
+            raise ValueError("TOKEN_COUNT_MODE must be tokenizer or estimate")
         return dict(
             embedding_url=api_base_url(env.get("EMBEDDING_BASE_URL", DEFAULT_EMBEDDING_URL),
                                        "EMBEDDING_BASE_URL"),
@@ -53,6 +58,8 @@ class AgentSettings:
             compaction_max_tokens=integer(env, "COMPACTION_MAX_TOKENS", DEFAULT_AUXILIARY_TOKENS),
             save_trajectories=flag(env, "SAVE_TRAJECTORIES", "1"),
             token_count_url=api_base_url(count_url, "TOKEN_COUNT_URL") if count_url else "",
+            token_count_key=api_key(env, "TOKEN_COUNT") if "TOKEN_COUNT_API_KEY" in env else None,
+            token_count_mode=count_mode,
             reasoning_field=replay_field, save_reasoning=flag(env, "SAVE_REASONING_CONTENT", "1"),
             verbosity=integer(env, "VERBOSITY", 0, minimum=0, maximum=1),
         )

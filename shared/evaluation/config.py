@@ -24,6 +24,7 @@ DEFAULT_AGENT_MAX_OUTPUT_TOKENS = 128 * 1024
 DEFAULT_AGENT_CONCURRENCY = 100
 DEFAULT_AGENT_BATCH_SIZE = 100
 LEGAL_AGENT_TASKS = {"e2e", "RuleRecall"}
+TEXT_JUDGE_TASKS = {"LegalApplication", "LegalConclusion"}
 DEEPSEEK_EFFORTS = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
 THINKING_FIELDS = {"thinking", "enable_thinking", "reasoning_effort"}
 REQUEST_FIELDS = {
@@ -268,7 +269,7 @@ class Endpoint:
         token_default = DEFAULT_AGENT_MAX_OUTPUT_TOKENS if task in LEGAL_AGENT_TASKS else DEFAULT_MAX_OUTPUT_TOKENS
         concurrency_default = DEFAULT_AGENT_CONCURRENCY if task in LEGAL_AGENT_TASKS else DEFAULT_CONCURRENCY
         requests_per_minute = (integer(env, "GENERATOR_REQUESTS_PER_MINUTE", 0, minimum=0)
-                               if task == "LegalApplication" and not judge else 0)
+                               if not judge and (task in TEXT_JUDGE_TASKS or task == "RuleRecall") else 0)
         return cls(url, model, api_key(env, role), integer(env, token_key, token_default),
                    integer(env, f"{role}_CONCURRENCY", concurrency_default),
                    parameters, response_format, configured_context_window(env, role), requests_per_minute)
@@ -311,7 +312,7 @@ class JudgeRunConfig:
         if mode == "rejudge":
             mode = "judge-only"
         modes = {"full", "judge-only", "validate-only"}
-        if task == "LegalApplication":
+        if task in TEXT_JUDGE_TASKS:
             modes.add("generate-only")
         if mode not in modes:
             raise ValueError(f"MODE must be one of: {', '.join(sorted(modes))} (rejudge aliases judge-only)")

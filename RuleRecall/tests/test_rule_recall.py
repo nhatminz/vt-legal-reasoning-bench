@@ -112,6 +112,36 @@ def test_scoring_preserves_article_and_document_matching():
     assert score_submission([], ["Điều 114 2010"])["f1"] is None
 
 
+def test_recall_estimate_mode_runs_without_tokenizer(tmp_path):
+    path = tmp_path / "input.jsonl"
+    corpus = tmp_path / "corpus"
+    make_corpus(corpus)
+    atomic_jsonl(path, [record("estimated")])
+
+    def respond(url, body):
+        assert url == "/v1/chat/completions"
+        assert body["model"] == "mock" and body["tools"] == TOOLS
+        return 200, completion(name="submit_rules", arguments={"rule_ids": [CITATION]})
+
+    with serve(respond) as url:
+        config = RecallConfig.from_env({
+            "INPUT_JSONL": str(path), "CORPUS_DIR": str(corpus), "OUTPUT_DIR": str(tmp_path / "runs"),
+            "RUN_ID": "estimate", "GENERATOR_BASE_URL": url, "GENERATOR_MODEL": "mock",
+            "EMBEDDING_BASE_URL": url, "EMBEDDING_MODEL": "mock-model", "GENERATOR_CONTEXT_WINDOW": "262144",
+            "TOKEN_COUNT_MODE": "estimate", "API_MAX_RETRIES": "0",
+        })
+        summary = asyncio.run(pipeline.run(config))
+
+    assert summary["score_complete"] and summary["macro_f1"] == 1
+    snapshot = json.loads((config.run_dir / "config.json").read_bytes())
+    resources = snapshot["identity"]["agent_resources"]
+    assert resources["token_count_mode"] == "estimate" and resources["token_count_url"] is None
+    [result], _ = read_hashed_jsonl(config.run_dir / pipeline.RESULTS)
+    with gzip.open(config.run_dir / result["trajectory"], "rt", encoding="utf-8") as stream:
+        [request] = [json.loads(line) for line in stream]
+    assert request["token_count_source"] == "estimated_utf8" and request["prompt_tokens"] > 0
+
+
 def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkeypatch):
     rows = [record("ok"), record("retry"), record("early", [GOLD_ONLY]), record("empty", [])]
     corpus = tmp_path / "corpus"
@@ -176,12 +206,14 @@ def test_recall_shared_workers_submission_resume_and_score_only(tmp_path, monkey
             "INPUT_JSONL": str(input_path), "CORPUS_DIR": str(corpus), "OUTPUT_DIR": str(tmp_path / "runs"),
             "RUN_ID": "full", "GENERATOR_BASE_URL": endpoint, "EMBEDDING_BASE_URL": endpoint, "GENERATOR_MODEL": "mock",
             "EMBEDDING_MODEL": "served-embedder", "EMBEDDING_INDEX_MODEL": "mock-model", "WORKERS": "128",
-            "GENERATOR_CONCURRENCY": "2", "BATCH_SIZE": "1", "MAX_STEPS": "3", "API_MAX_RETRIES": "0",
+            "GENERATOR_CONCURRENCY": "2", "GENERATOR_REQUESTS_PER_MINUTE": "1200", "TOKEN_COUNT_API_KEY": "",
+            "BATCH_SIZE": "1", "MAX_STEPS": "3", "API_MAX_RETRIES": "0",
         })
         stats = asyncio.run(pipeline.run(config))
         snapshot = json.loads((config.run_dir / "config.json").read_bytes())
         assert snapshot["identity"]["generator"]["context_window"] == 524288
         assert snapshot["identity"]["agent_resources"]["token_count_url"] == endpoint.removesuffix("/v1") + "/tokenize"
+        assert snapshot["runtime"]["generator_requests_per_minute"] == 1200
         assert worker_counts == [2] and len(embeddings) == 1 and len(requests) == 6
         assert stats["statuses"] == {"submitted": 2, "llm_error": 1, "no_tool_calls": 1}
         assert stats["macro_f1"] == pytest.approx(1 / 3)

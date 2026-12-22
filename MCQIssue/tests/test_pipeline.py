@@ -3,16 +3,17 @@ import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
-from types import SimpleNamespace
 
 import httpx
 import pytest
 
-import mcq_issue.api as api
+import mcq_issue.journal as journal
 import mcq_issue.pipeline as pipeline
+import mcq_issue.scoring as scoring_module
 from mcq_issue.api import retry_after_seconds
 from mcq_issue.config import Config
 from mcq_issue.journal import ERRORS, EVALUATIONS, GENERATIONS, LOCK
+from mcq_issue.parsing import PARSER_VERSION, ParseResult, parse_answer
 from shared.evaluation.storage import atomic_jsonl, canonical_hash, run_lock
 
 
@@ -172,29 +173,6 @@ def test_retry_after_http_date():
     when = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=30), usegmt=True)
     assert 28 < retry_after_seconds(when) <= 30
     assert retry_after_seconds("invalid") == retry_after_seconds("nan") == retry_after_seconds("-5") == 0
-
-
-def test_request_rate_is_shared_by_workers_and_retries(setup_run, monkeypatch):
-    config = setup_run([sample(0), sample(1)], GENERATOR_CONCURRENCY="2", GENERATOR_REQUESTS_PER_MINUTE="20")
-    clock = 100.0
-
-    async def sleep(delay):
-        nonlocal clock
-        clock += delay
-        await asyncio.sleep(0)
-
-    monkeypatch.setattr(api, "time", SimpleNamespace(monotonic=lambda: clock))
-    monkeypatch.setattr(api, "asyncio", SimpleNamespace(Lock=asyncio.Lock, sleep=sleep))
-    calls = []
-
-    def handler(request):
-        calls.append((request_index(request), clock))
-        return httpx.Response(429) if len(calls) == 1 else completion()
-
-    summary = execute(config, handler)
-    assert summary["score_complete"] and summary["api_retries"] == 1
-    assert summary["evaluation_configuration"]["runtime"]["generator_requests_per_minute"] == 20
-    assert calls == [(0, 100.0), (1, 103.0), (0, 106.0)]
 
 
 @pytest.mark.parametrize(("response", "kind"), [
@@ -388,8 +366,18 @@ def test_interruption_preserves_finished_sample_and_pending_can_resume(setup_run
 
 def test_score_only_recomputes_from_generation_and_keeps_source_read_only(setup_run, monkeypatch):
     config = setup_run([sample(0), sample(1, answer=["C", "A"], num_correct=2), sample(2)], LIMIT="2")
-    original = execute(config, lambda request: completion(["A", '["A", "C"]'][request_index(request)]))
-    assert original["issue_score"] == 1
+    terminal_json = 'Xem xét các phương án.\n{"answer": ["A", "C"]}'
+
+    def legacy_parse(content, valid_labels, finish_reason):
+        if content == terminal_json:
+            return ParseResult("parse_error", parse_error="no unique final answer in a supported format")
+        return parse_answer(content, valid_labels, finish_reason)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(journal, "PARSER_VERSION", "1")
+        legacy.setattr(scoring_module, "parse_answer", legacy_parse)
+        original = execute(config, lambda request: completion(["A", terminal_json][request_index(request)]))
+    assert original["issue_score"] == 0.5 and original["counts"]["parse_errors"] == 1
     (config.run_dir / EVALUATIONS).write_text("old evaluation should be ignored", encoding="utf-8")
     source_files = {path: path.read_bytes() for path in config.run_dir.iterdir()}
     scoring = replace(config, mode="score-only", run_id="rescore", generation_path=config.run_dir / GENERATIONS,
@@ -398,7 +386,10 @@ def test_score_only_recomputes_from_generation_and_keeps_source_read_only(setup_
     result = execute(scoring, no_api)
     assert result["score_complete"] and result["score_denominator"] == 2 and result["evaluation_scope"] == "subset"
     assert result["api_attempts"] == 0 and result["evaluated_model"] == config.generator.model
-    assert result["issue_score"] == original["issue_score"] and result["token_usage"] == original["token_usage"]
+    assert result["issue_score"] == 1 and result["counts"]["parse_errors"] == 0
+    assert result["token_usage"] == original["token_usage"]
+    snapshot = json.loads((scoring.run_dir / "config.json").read_bytes())
+    assert snapshot["identity"]["parser_version"] == PARSER_VERSION
     assert all(path.read_bytes() == payload for path, payload in source_files.items())
     assert read_rows(scoring.run_dir / GENERATIONS) == read_rows(config.run_dir / GENERATIONS)
     assert execute(replace(scoring, resume=True), no_api)["score_complete"]

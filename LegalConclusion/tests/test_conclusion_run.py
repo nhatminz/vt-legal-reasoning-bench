@@ -139,6 +139,27 @@ def test_conclusion_allowlist_retries_and_independent_concurrency(tmp_path):
     assert len(list(config.run_dir.glob("generations.jsonl.torn-tail.*.bak"))) == 1
 
 
+def test_conclusion_generate_only_checkpoint_can_be_judged(tmp_path):
+    path = tmp_path / "input.jsonl"
+    atomic_jsonl(path, [case(0)])
+    env = {"INPUT_JSONL": str(path), "OUTPUT_DIR": str(tmp_path / "out"),
+           "GENERATOR_CONTEXT_WINDOW": "262144", "JUDGE_CONTEXT_WINDOW": "262144",
+           "GENERATOR_REQUESTS_PER_MINUTE": "22"}
+    config = load_config({**env, "MODE": "generate-only", "RUN_ID": "generate"})
+    assert config.judge is None and config.generator.requests_per_minute == 22
+    blocked = httpx.MockTransport(lambda _: pytest.fail("called an unused endpoint"))
+    summary = asyncio.run(run(config, generator_transport=httpx.MockTransport(lambda _: completion("Trả tiền.")),
+                              judge_transport=blocked))
+    assert summary["status"] == "completed"
+    assert summary["api_calls_by_stage"] == {"generation": 1, "evaluation": 0}
+
+    judge = load_config({**env, "MODE": "judge-only", "RUN_ID": "judge",
+                         "GENERATION_JSONL": str(config.run_dir / "generations.jsonl")})
+    summary = asyncio.run(run(judge, generator_transport=blocked,
+                              judge_transport=httpx.MockTransport(lambda _: completion(labels(2)))))
+    assert summary["score_complete"] and summary["conclusion_score"] == 1
+
+
 def test_conclusion_rejudge_rejects_tampered_final_answer(tmp_path):
     path = tmp_path / "input.jsonl"
     atomic_jsonl(path, [case(0)])

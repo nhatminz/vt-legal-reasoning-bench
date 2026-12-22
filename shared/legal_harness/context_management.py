@@ -189,15 +189,17 @@ class ContextController:
         if limit is not None and prompt_tokens > limit:
             raise ContextBudgetError(f"{kind}: prompt uses {prompt_tokens} tokens with only {limit} available")
 
+        count_source = getattr(self.agent, "token_count_source", "vllm_tokenize")
+
         def on_request(payload, call):
-            call.update(prompt_tokens=prompt_tokens, token_count_source="vllm_tokenize")
+            call.update(prompt_tokens=prompt_tokens, token_count_source=count_source)
             if self.trajectory is None:
                 return
             wire = payload["messages"]
             row = {
                 "id": self.sample_id, "kind": kind, "step": step, "request_id": call["request_id"],
                 "compaction_index": len(self.compactions), "max_tokens": payload["max_tokens"],
-                "prompt_tokens": prompt_tokens, "token_count_source": "vllm_tokenize",
+                "prompt_tokens": prompt_tokens, "token_count_source": count_source,
                 "context_window": self.window,
                 "tools": payload.get("tools", []), **metadata,
                 "messages": messages if self.save_reasoning else _public_messages(messages),
