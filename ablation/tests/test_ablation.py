@@ -1,138 +1,320 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
-from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from types import SimpleNamespace
 
+import faiss
 import httpx
+import numpy as np
 import pytest
 
-from irac_ablation.config import STAGES, load_config
-from irac_ablation.pipeline import run
+from e2e_evaluation.irac import CONSULT_TOOL, INSTRUCTIONS, IRACRouting, STAGES, STAGE_TOOLS
+from e2e_evaluation.pipeline import run, strategy_prompt
+from irac_ablation.config import load_config
 from shared.evaluation.storage import atomic_jsonl, read_hashed_jsonl
+from shared.legal_harness.context_management import ContextController
+
+FACTS = "Tình tiết riêng của vụ việc."
+SOURCE = "Điều 7. Quy phạm từ corpus"
+ISSUE = "Vấn đề từ I"
+PRELIM_QUESTION = "Kết luận có thể phụ thuộc vào yêu cầu nào?"
+PRELIM_ISSUE = "I có thể làm rõ yêu cầu tranh chấp nào không?"
+PRELIM_ISSUE_REPLY = "I xác định phạm vi tranh chấp sơ bộ."
+PRELIM_REPLY = "C đưa ra kết quả dự kiến có điều kiện."
+ISSUE_QUESTION = "Cần làm rõ phạm vi yêu cầu nào?"
+ISSUE_CLARIFIED = "Phạm vi yêu cầu được I làm rõ."
+TIMING_QUESTION = "Cần xác minh hiệu lực của Điều 7."
+TIMING_RULES = "R xác nhận văn bản còn hiệu lực."
+RELATIONSHIP_QUESTION = "Văn bản có liên hệ nào làm thay đổi kết luận?"
+RELATIONSHIP_ISSUE = "Vấn đề về mốc thời gian phát sinh yêu cầu là gì?"
+RELATIONSHIP_CLARIFIED = "I xác định mốc thời gian của yêu cầu."
+RELATIONSHIP_RULES = "R xác nhận quan hệ văn bản từ corpus."
+RULES = "Áp dụng Điều 7 của Văn bản từ corpus"
+APPLICATION = "Áp dụng luật từ A"
+APPLICATION_QUESTION = "Bước đối chiếu điều kiện đã đáp ứng như thế nào?"
+APPLICATION_REPLY = "A giải thích lại kết quả đối chiếu."
+CONCLUSION = "Phán quyết từ C"
+
+
+def completion(content, *, tool=None, args=None):
+    message = {"content": content, "reasoning": "PRIVATE_REASONING"}
+    if tool:
+        message["tool_calls"] = [{"id": "call-" + tool, "type": "function",
+                                  "function": {"name": tool, "arguments": json.dumps(args)}}]
+    return {"choices": [{"message": message, "finish_reason": "tool_calls" if tool else "stop"}]}
+
+
+def ask(target, question):
+    return completion(None, tool=CONSULT_TOOL, args={"target_stage": target, "question": question})
 
 
 @pytest.fixture
-def settings(tmp_path):
+def benchmark(tmp_path):
+    root = tmp_path / "corpus"
+    (root / "data").mkdir(parents=True)
+    with gzip.open(root / "data/train-00000.jsonl.gz", "wt", encoding="utf-8") as stream:
+        stream.write(json.dumps({"id": "7", "full_content": SOURCE, "ngay_co_hieu_luc": "2020-01-01"}) + "\n")
+    atomic_jsonl(root / "id_map.jsonl", [{"id": "7", "title": "Văn bản từ corpus"}])
+    index = faiss.IndexFlatIP(2)
+    index.add(np.array([[1, 0]], dtype=np.float32))
+    faiss.write_index(index, str(root / "index.faiss"))
+    (root / "manifest.json").write_text(json.dumps({
+        "version": 4, "vector_storage": "faiss_only", "rows": 1, "dimension": 2,
+        "embedding_model": "fixture-embedder", "shard_rows": 1,
+    }), encoding="utf-8")
     dataset = tmp_path / "e2e.jsonl"
     atomic_jsonl(dataset, [{
         "doc_name": "sample", "category": "Civil",
-        "input": {"facts_clean": "Tình tiết riêng của vụ việc.", "issues": ["GOLD_ISSUE"],
+        "input": {"facts_clean": FACTS, "issues": ["GOLD_ISSUE"],
                   "rules": [{"law_str": "GOLD_LAW", "citation_str": None, "context_text": "GOLD_RULE"}],
                   "application": "GOLD_APPLICATION"},
         "expected_answer": "GOLD_OUTCOME",
         "rubrics": {"criteria": [{"criterion_id": "C1", "description": "GOLD_RUBRIC", "evidence": "GOLD_EVIDENCE"}]},
     }])
-    return {"INPUT_JSONL": str(dataset), "OUTPUT_DIR": str(tmp_path / "outputs"), "RUN_ID": "cascade",
+    return {"INPUT_JSONL": str(dataset), "OUTPUT_DIR": str(tmp_path / "runs"), "RUN_ID": "cascade",
+            "CORPUS_DIR": str(root), "EMBEDDING_MODEL": "fixture-embedder", "EXPECTED_COUNT": "1",
             "GENERATOR_CONTEXT_WINDOW": "16384", "JUDGE_CONTEXT_WINDOW": "16384",
-            "API_MAX_RETRIES": "0", "RETRY_BACKOFF_SECONDS": "0", "EXPECTED_COUNT": "1"}
+            "GENERATOR_MAX_OUTPUT_TOKENS": "2048", "API_MAX_RETRIES": "0", "RETRY_BACKOFF_SECONDS": "0"}
 
 
-def endpoints():
-    return {f"{stage}_{field}": value for stage in STAGES for field, value in (
-        ("BASE_URL", f"http://endpoint-{stage.lower()}/v1"), ("MODEL", f"model-{stage}"),
-        ("API_KEY", f"private-key-{stage}"),
-    )}
+@pytest.fixture
+def models():
+    observed, errors = [], []
+    options = {"consult": False, "fail_conclusion": False, "wrong_role": False}
 
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            try:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                code, payload = self.answer(body)
+            except Exception as exc:
+                errors.append(exc)
+                code, payload = 500, {"error": "mock assertion failed"}
+            data = json.dumps(payload, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
-RULES = [{"law_str": "Văn bản từ R", "citation_str": None, "context_text": "Quy phạm từ R"}]
-OUT = {"I": json.dumps({"issues": ["Vấn đề từ I"]}, ensure_ascii=False),
-       "R": "~~~json\n" + json.dumps({"rules": RULES}, ensure_ascii=False) + "\n~~~",
-       "A": "Áp dụng luật từ A", "C": "Phán quyết từ C"}
+        def answer(self, body):
+            if self.path == "/tokenize":
+                return 200, {"count": 900, "max_model_len": 16384}
+            if self.path == "/v1/embeddings":
+                assert body["model"] == "fixture-embedder" and body["input"] == ["query: tìm Điều 7"]
+                observed.append("embedding")
+                return 200, {"data": [{"index": 0, "embedding": [1, 0]}]}
+            assert self.path == "/v1/chat/completions"
+            assert "GOLD_" not in json.dumps(body) and "PRIVATE_REASONING" not in json.dumps(body)
+            messages = body["messages"]
+            role_prompt = messages[0]["content"]
+            assert role_prompt.startswith(strategy_prompt("irac") + "\n\n")
+            stage = next(stage for stage in STAGES if f"chỉ thực hiện bước {stage} theo mục 5" in role_prompt)
+            instruction = messages[1]["content"]
+            assert instruction.startswith(f"{FACTS}\n\n{INSTRUCTIONS[stage]}")
+            context = [message["content"] for message in messages if message["role"] == "assistant"]
+            observations = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
+            retrieved = [item for item in observations if "forwarded_to" not in item]
+            assert all(tool in STAGE_TOOLS[stage] for tool in body.get("tools", []))
+            if stage == "I":
+                assert body["model"] == "model-I"
+                assert body["max_tokens"] == 512
+                assert body["reasoning_effort"] == "low"
+                if PRELIM_ISSUE in instruction:
+                    observed.append("I replies C")
+                    return 200, completion(PRELIM_ISSUE_REPLY)
+                if ISSUE_QUESTION in instruction:
+                    assert observations[-1] == {"forwarded_to": "I"}
+                    observed.append("I clarify")
+                    return 200, completion(ISSUE_CLARIFIED)
+                if RELATIONSHIP_ISSUE in instruction:
+                    observed.append("I clarify timing")
+                    return 200, completion(RELATIONSHIP_CLARIFIED)
+                observed.append("I")
+                if options["consult"] and PRELIM_REPLY not in context:
+                    return 200, ask("C", PRELIM_QUESTION)
+                return 200, completion(ISSUE)
+            if stage == "C" and PRELIM_QUESTION in instruction:
+                assert body["model"] == "model-AC"
+                if PRELIM_ISSUE_REPLY not in context:
+                    observed.append("C asks suspended I")
+                    return 200, ask("I", PRELIM_ISSUE)
+                observed.append("C replies I")
+                return 200, completion(PRELIM_REPLY)
+            assert ISSUE in context
+            if stage == "R":
+                assert body["model"] == "model-R"
+                assert self.headers["Authorization"] == "Bearer private-key-R"
+                if options["consult"] and ISSUE_CLARIFIED not in context:
+                    observed.append("R asks I")
+                    return 200, ask("I", ISSUE_QUESTION)
+                if TIMING_QUESTION in instruction:
+                    if any(item.get("status") == "valid" for item in retrieved):
+                        observed.append("R replies A")
+                        return 200, completion(TIMING_RULES)
+                    observed.append("R checks validity")
+                    return 200, completion(None, tool="check_validity",
+                                           args={"rule_id": "7", "start": "2024-01-01", "end": "2024-01-01"})
+                if RELATIONSHIP_QUESTION in instruction:
+                    if RELATIONSHIP_CLARIFIED not in context:
+                        observed.append("R asks I again")
+                        return 200, ask("I", RELATIONSHIP_ISSUE)
+                    if any("relationships" in item for item in retrieved):
+                        observed.append("R replies C")
+                        return 200, completion(RELATIONSHIP_RULES)
+                    observed.append("R checks relationship")
+                    return 200, completion(None, tool="check_relationship", args={"rule_id": "7"})
+                if not retrieved:
+                    observed.append("R search")
+                    return 200, completion(None, tool="search_legal_rules", args={"query": "tìm Điều 7", "top_k": 1})
+                assert retrieved[0]["results"] == [{"id": "7", "title": "Văn bản từ corpus"}]
+                if len(retrieved) == 1:
+                    observed.append("R get")
+                    return 200, completion(None, tool="get_legal_rule", args={"rule_id": "7"})
+                assert retrieved[1]["full_content"] == SOURCE
+                observed.append("R rules")
+                return 200, completion(RULES)
 
+            assert body["model"] == "model-AC"
+            assert RULES in context and retrieved[1]["full_content"] == SOURCE
+            if stage == "A":
+                if APPLICATION_QUESTION in instruction:
+                    assert APPLICATION in context
+                    observed.append("A replies C")
+                    return 200, completion(APPLICATION_REPLY)
+                observed.append("A")
+                if options["consult"] and TIMING_RULES not in context:
+                    return 200, ask("R", TIMING_QUESTION)
+                assert APPLICATION not in context
+                return 200, completion(APPLICATION)
+            assert stage == "C"
+            assert APPLICATION in context
+            observed.append("C")
+            if options["wrong_role"]:
+                return 200, completion(None, tool="search_legal_rules", args={"query": "tìm Điều 7"})
+            if options["consult"] and RELATIONSHIP_RULES not in context:
+                return 200, ask("R", RELATIONSHIP_QUESTION)
+            if options["consult"] and APPLICATION_REPLY not in context:
+                return 200, ask("A", APPLICATION_QUESTION)
+            return (503, {}) if options["fail_conclusion"] else (200, completion(CONCLUSION))
 
-def response(text):
-    return httpx.Response(200, json={"choices": [{"message": {"content": text, "reasoning": "PRIVATE_REASONING"},
-                                                    "finish_reason": "stop"}],
-                                     "usage": {"prompt_tokens": 80, "completion_tokens": 20, "total_tokens": 100}})
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        env = {f"{stage}_BASE_URL": url for stage in STAGES}
+        env.update({"I_MODEL": "model-I", "R_MODEL": "model-R", "A_MODEL": "model-AC", "C_MODEL": "model-AC",
+                    "R_API_KEY": "private-key-R", "I_MAX_OUTPUT_TOKENS": "512",
+                    "I_EXTRA_BODY": '{"reasoning_effort":"low"}', "EMBEDDING_BASE_URL": url})
+        try:
+            yield env, observed, options
+        finally:
+            server.shutdown()
+            thread.join()
+    assert not errors, errors
 
 
 def judge(request):
     body = json.loads(request.content)
     payload = json.loads(body["messages"][1]["content"])
-    assert payload["model_answer"] == OUT["C"]
-    assert payload["expected_answer"] == "GOLD_OUTCOME"
+    assert payload["model_answer"] == CONCLUSION and payload["expected_answer"] == "GOLD_OUTCOME"
     assert payload["input"]["issues"] == ["GOLD_ISSUE"]
-    assert payload["rubrics"]["criteria"][0]["criterion_id"] == "C1"
     assert body["response_format"]["json_schema"]["name"] == "conclusion_evaluation"
-    return response(json.dumps({"criterion_scores": [
+    content = json.dumps({"criterion_scores": [
         {"criterion_id": "C1", "score": 2, "explanation": "Đạt yêu cầu", "reference_problem": None},
-    ]}))
+    ]})
+    return httpx.Response(200, json=completion(content))
 
 
-def test_full_cascade_handoffs_and_cmdrs(settings):
-    config = load_config({**settings, **endpoints(), "I_MAX_OUTPUT_TOKENS": "512",
-                          "I_EXTRA_BODY": '{"reasoning_effort":"low"}'})
-    observed = []
-
-    def generate(request):
-        assert request.url.path == "/v1/chat/completions"
-        body = json.loads(request.content)
-        stage = body["model"][-1]
-        assert request.url.host == f"endpoint-{stage.lower()}"
-        assert request.headers["Authorization"] == f"Bearer private-key-{stage}"
-        assert "GOLD_" not in request.content.decode() and "PRIVATE_REASONING" not in request.content.decode()
-        content = body["messages"][1]["content"]
-        if stage == "I":
-            assert json.loads(content) == {"facts_clean": "Tình tiết riêng của vụ việc."}
-            assert body["max_tokens"] == 512 and body["reasoning_effort"] == "low"
-        elif stage == "R":
-            assert json.loads(content) == {"facts_clean": "Tình tiết riêng của vụ việc.", "issues": ["Vấn đề từ I"]}
-        elif stage == "A":
-            assert "Vấn đề từ I" in content and "Quy phạm từ R" in content and OUT["A"] not in content
-        else:
-            payload = json.loads(content)
-            assert payload["issues"] == ["Vấn đề từ I"] and payload["rules"] == RULES
-            assert payload["application"] == OUT["A"]
-        observed.append(stage)
-        return response(OUT[stage])
-
-    result = asyncio.run(run(config, stage_transports={stage: httpx.MockTransport(generate) for stage in STAGES},
-                             judge_transport=httpx.MockTransport(judge)))
-    assert observed == list(STAGES)
-    assert result["score_complete"] and result["e2e_score"] == 1.0
-    assert result["api_calls_by_stage"] == {"generation": 4, "evaluation": 1}
-    assert result["irac_models"] == {stage: f"model-{stage}" for stage in STAGES}
-    rows, _ = read_hashed_jsonl(config.run_dir / "irac_stages.jsonl")
-    assert [row["irac_stage"] for row in rows] == observed
-    assert "private-key-" not in (config.run_dir / "config.json").read_text()
+@pytest.mark.parametrize("source,target", [(source, target) for source in STAGES for target in STAGES])
+def test_consultation_targets_preserve_roles_and_return_to_caller(source, target):
+    agents = {stage: SimpleNamespace(context_window=16384, redaction_keys=()) for stage in STAGES}
+    routing = IRACRouting(agents)
+    messages = [{"role": "system", "content": strategy_prompt("irac")}, {"role": "user", "content": FACTS}]
+    context = ContextController(agents["I"], messages, STAGE_TOOLS["R"], context_window=16384)
+    routing.enter(context, initial=True)
+    for _ in range(STAGES.index(source)):
+        assert not routing.finish(context)
+    consult_tool = next(tool for tool in routing.tools(12) if tool["function"]["name"] == CONSULT_TOOL)
+    allowed = consult_tool["function"]["parameters"]["properties"]["target_stage"]["enum"]
+    assert set(allowed) == set(STAGES) - {source}
+    call = ask(target, "Câu hỏi thử.")["choices"][0]["message"]["tool_calls"][0]
+    routing.consult(context, [call], step=1)
+    if source == target:
+        assert not routing.consultations and routing.stage == source
+        assert json.loads(context.active[-1]["content"])["allowed_stages"] == allowed
+        return
+    assert routing.stage == target and context.agent is agents[target]
+    assert INSTRUCTIONS[target] in context.active[1]["content"]
+    assert "Câu hỏi thử." in context.active[1]["content"]
+    assert not routing.finish(context)
+    assert routing.stage == source and context.agent is agents[source]
 
 
-def test_generate_resume_after_stage_failure_and_judge_only(settings):
-    config = load_config({**settings, **endpoints(), "MODE": "generate-only"})
-    attempts = []
+def test_runs_standard_e2e_with_one_transcript_and_separate_a_c_calls(benchmark, models):
+    env, observed, options = models
+    options["consult"] = True
+    config = load_config({**env, **benchmark})
+    summary = asyncio.run(run(config, judge_transport=httpx.MockTransport(judge)))
+    assert summary["score_complete"] and summary["e2e_score"] == 1.0
+    assert observed == ["I", "C asks suspended I", "I replies C", "C replies I", "I",
+                        "R asks I", "I clarify", "R search", "embedding", "R get", "R rules",
+                        "A", "R checks validity", "R replies A", "A", "C", "R asks I again", "I clarify timing",
+                        "R checks relationship", "R replies C", "C", "A replies C", "C"]
+    assert summary["harness"]["tool_counts"]["check_validity"] == 1
+    assert summary["harness"]["tool_counts"]["check_relationship"] == 1
+    assert summary["api_calls_by_stage"] == {"generation": 22, "evaluation": 1}
+    assert summary["irac_models"] == {"I": "model-I", "R": "model-R", "A": "model-AC", "C": "model-AC"}
+    assert config.stage_endpoints["A"] is not config.stage_endpoints["C"]
+    rows, _ = read_hashed_jsonl(config.run_dir / "generations.jsonl")
+    trace = json.loads((config.run_dir / rows[0]["metadata"]["conversation"]).read_text())
+    assert [call["irac_stage"] for call in trace["calls"]] == [
+        "I", "C", "I", "C", "I", "R", "I", "R", "R", "R", "A", "R", "R", "A",
+        "C", "R", "I", "R", "R", "C", "A", "C",
+    ]
+    questions = trace["conversation"]["irac_consultations"]
+    assert [(event["from_stage"], event["to_stage"], event["question"]) for event in questions] == [
+        ("I", "C", PRELIM_QUESTION), ("C", "I", PRELIM_ISSUE), ("R", "I", ISSUE_QUESTION),
+        ("A", "R", TIMING_QUESTION), ("C", "R", RELATIONSHIP_QUESTION), ("R", "I", RELATIONSHIP_ISSUE),
+        ("C", "A", APPLICATION_QUESTION),
+    ]
+    assert rows[0]["raw_response"] == CONCLUSION
+    assert "private-key-R" not in (config.run_dir / "config.json").read_text()
 
-    def generate(request):
-        body = json.loads(request.content)
-        stage = body["model"][-1]
-        attempts.append(stage)
-        if stage == "R" and attempts.count("R") == 1:
-            return response("JSON hỏng")
-        if stage == "C":
-            return httpx.Response(503)
-        return response(OUT[stage])
 
-    def blocked(_):
-        pytest.fail("unexpected endpoint request")
+def test_role_c_cannot_search_the_corpus_directly(benchmark, models):
+    env, observed, options = models
+    options["wrong_role"] = True
+    config = load_config({**env, **benchmark, "MODE": "generate-only", "MAX_STEPS": "6"})
+    summary = asyncio.run(run(config))
+    assert observed == ["I", "R search", "embedding", "R get", "R rules", "A", "C"]
+    assert summary["harness"]["tool_counts"]["search_legal_rules"] == 1
+    assert summary["counts"]["generated"] == 0
+    assert summary["failures"][0]["error_type"] == "incomplete_response"
+    assert "unavailable during step C" in summary["failures"][0]["error"]
 
-    no_calls = httpx.MockTransport(blocked)
-    result = asyncio.run(run(config, stage_transports={stage: httpx.MockTransport(generate) for stage in STAGES},
-                             judge_transport=no_calls))
-    assert attempts == ["I", "R", "R", "A", "C"]
-    assert result["status"] == "completed_with_errors"
-    assert result["irac_failed_cases"] == {"sample": "C"} and result["irac_stages"]["R"]["api_attempts"] == 2
-    assert result["api_calls_by_stage"] == {"generation": 5, "evaluation": 0}
 
-    resumed = asyncio.run(run(replace(config, resume=True), stage_transports={
-        **dict.fromkeys(("I", "R", "A"), no_calls), "C": httpx.MockTransport(lambda _: response(OUT["C"])),
-    }, judge_transport=no_calls))
-    assert resumed["status"] == "completed" and resumed["irac_failed_cases"] == {}
-    assert resumed["counts"]["generated"] == 1 and resumed["api_calls_by_stage"]["generation"] == 6
+def test_generate_only_resume_and_rejudge_use_standard_e2e_artifacts(benchmark, models, tmp_path):
+    env, observed, options = models
+    settings = {**env, **benchmark, "MODE": "generate-only"}
+    options["fail_conclusion"] = True
+    config = load_config(settings)
+    attempt = ["I", "R search", "embedding", "R get", "R rules", "A", "C"]
+    result = asyncio.run(run(config))
+    assert result["status"] == "completed_with_errors" and observed == attempt
+    options["fail_conclusion"] = False
+    result = asyncio.run(run(load_config({**settings, "RESUME": "1"})))
+    assert result["status"] == "completed" and observed == attempt * 2
+    result = asyncio.run(run(load_config({**settings, "RESUME": "1"})))
+    assert result["status"] == "completed" and observed == attempt * 2
 
     source = config.run_dir / "generations.jsonl"
-    before = source.read_bytes()
-    scoring = load_config({**settings, "RUN_ID": "judge", "MODE": "judge-only", "GENERATION_JSONL": str(source)})
-    scored = asyncio.run(run(scoring, stage_transports=dict.fromkeys(STAGES, no_calls),
-                             judge_transport=httpx.MockTransport(judge)))
-    assert scored["e2e_score"] == 1.0 and scored["api_calls_by_stage"] == {"generation": 0, "evaluation": 1}
-    assert source.read_bytes() == before
+    scoring = load_config({**benchmark, "MODE": "judge-only", "RUN_ID": "judge", "GENERATION_JSONL": str(source),
+                           "CORPUS_DIR": str(tmp_path / "unavailable"), "EMBEDDING_BASE_URL": "unused"})
+    result = asyncio.run(run(scoring, judge_transport=httpx.MockTransport(judge)))
+    assert result["e2e_score"] == 1.0 and result["api_calls_by_stage"] == {"generation": 0, "evaluation": 1}
+    assert result["irac_models"]["C"] == "model-AC" and observed == attempt * 2

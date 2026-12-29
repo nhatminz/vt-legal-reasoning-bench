@@ -1,7 +1,7 @@
+from e2e_evaluation.pipeline import run
 from shared.evaluation.cli import main
 
 from .config import load_config
-from .pipeline import run
 
 
 if __name__ == "__main__":

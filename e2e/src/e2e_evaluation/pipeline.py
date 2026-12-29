@@ -23,7 +23,7 @@ from shared.evaluation.judging import evaluate_sample, stream_evaluation
 from shared.evaluation.storage import (
     atomic_json, canonical_hash, file_hash, implementation_hash, prepare_run, read_object, run_lock, sha256,
 )
-from shared.evaluation.workflow import run_log
+from shared.evaluation.workflow import bounded_map, run_log
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
 from shared.legal_harness.session import CONTEXT_COUNTERS
@@ -31,6 +31,7 @@ from shared.legal_harness.workers import agent_identity, preflight_tokenizer, ru
 
 from .agent import run_task
 from .config import E2EConfig
+from .irac import STAGE_TOOLS
 
 @lru_cache
 def strategy_prompt(strategy: str) -> str:
@@ -49,13 +50,25 @@ def strategy_prompt(strategy: str) -> str:
 
 
 def _e2e_identity(config: E2EConfig, corpus: CorpusSnapshot) -> dict:
-    return {"e2e_strategy": config.strategy, **agent_identity(config, corpus, config.run, CONCLUSION_TOOLS)}
+    identity = {"e2e_strategy": config.strategy, **agent_identity(config, corpus, config.run, CONCLUSION_TOOLS)}
+    if config.stage_endpoints:
+        endpoints = {}
+        for stage, endpoint in config.stage_endpoints.items():
+            stage_run = replace(config.run, generator=endpoint)
+            resources = agent_identity(replace(config, run=stage_run), corpus, stage_run, STAGE_TOOLS[stage])
+            endpoints[stage] = {**endpoint.request_settings(), "concurrency": endpoint.concurrency,
+                                "tools_sha256": resources["tools_sha256"],
+                                "token_count_url": resources["agent_resources"]["token_count_url"]}
+        identity["irac_endpoints"] = endpoints
+    return identity
 
 
 def _start_workers(stack: ExitStack, config: E2EConfig, identity: dict, skill: str,
                    worker_count: int) -> ProcessPoolExecutor:
+    endpoints = [config.run.judge, *config.stage_endpoints.values()]
     return start_agent_workers(stack, config, config.run, identity["embedding"]["model"], skill, worker_count,
-                               run_task, redaction_keys=(config.run.judge.api_key,))
+                               run_task, redaction_keys=tuple(endpoint.api_key for endpoint in endpoints if endpoint),
+                               stage_endpoints=config.stage_endpoints)
 
 
 def _check_output_dir(path: Path) -> None:
@@ -114,7 +127,8 @@ def _recover_attempts(journal: JudgeJournal) -> None:
 
 def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) -> dict:
     # Generations imported for rejudging carry their original agent telemetry.
-    harness_rows = [row["metadata"]["harness"] for row in journal.generations.values()]
+    harness_rows = [row["metadata"]["harness"] for row in journal.generations.values()
+                    if "harness" in row["metadata"]]
     harness_rows.extend(row["metadata"]["harness"] for row in journal.errors
                         if row["stage"] == "generation" and row["status"] == "failed")
     counts = Counter({spec["function"]["name"]: 0 for spec in CONCLUSION_TOOLS})
@@ -126,8 +140,10 @@ def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) 
         category: {**metrics, "e2e_score": metrics["conclusion_score"], "e2e_score_10": metrics["conclusion_score_10"]}
         for category, metrics in summary["by_category"].items()
     }
+    endpoints = journal.identity.get("irac_endpoints", {})
     return {
         "e2e_strategy": config.strategy,
+        **({"irac_models": {stage: item["model"] for stage, item in endpoints.items()}} if endpoints else {}),
         "e2e_score": summary["conclusion_score"], "e2e_score_10": summary["conclusion_score_10"],
         "by_category": breakdown,
         "evaluation_configuration": {
@@ -156,27 +172,46 @@ def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) 
     }
 
 
+async def _resolve_models(config: E2EConfig, judge_transport) -> E2EConfig:
+    run_config = config.run
+    if not config.stage_endpoints:
+        run_config = await resolve_contexts(run_config, judge_transport=judge_transport)
+        if run_config.generator is not None:
+            generator = await preflight_tokenizer(config, run_config.generator, CONCLUSION_TOOLS, run_config.api_timeout)
+            run_config = replace(run_config, generator=generator)
+        return replace(config, run=run_config)
+
+    async def stage_endpoint(stage, endpoint):
+        stage_run = await resolve_contexts(replace(config.run, generator=endpoint, judge=None))
+        return stage, await preflight_tokenizer(config, stage_run.generator, STAGE_TOOLS[stage], stage_run.api_timeout)
+
+    run_config, endpoints = await asyncio.gather(
+        resolve_contexts(replace(run_config, generator=None), judge_transport=judge_transport),
+        asyncio.gather(*(stage_endpoint(stage, endpoint) for stage, endpoint in config.stage_endpoints.items())),
+    )
+    stages = dict(endpoints)
+    return replace(config, run=replace(run_config, generator=stages["C"]), stage_endpoints=stages)
+
+
 async def run(config: E2EConfig, *, judge_transport=None) -> dict:
     run_config = config.run
     samples, digest = read_dataset(run_config.input_path, facts_only=True)
     check_expected_count(run_config, len(samples))
-    source = read_source(run_config, samples, digest, strategy=config.strategy)
+    source = read_source(run_config, samples, digest, strategy=config.strategy if run_config.task == "e2e" else None)
     selected_ids = source.identity["selected_ids"] if source is not None else list(samples)
     selected = {name: samples[name] for name in selected_ids[:run_config.limit]}
     skill = strategy_prompt(config.strategy)
-    corpus = CorpusSnapshot.inspect(config.corpus_dir) if run_config.mode == "full" else None
-    run_config = await resolve_contexts(run_config, judge_transport=judge_transport)
-    if corpus is not None:
-        generator = await preflight_tokenizer(config, run_config.generator, CONCLUSION_TOOLS, run_config.api_timeout)
-        run_config = replace(run_config, generator=generator)
-    config = replace(config, run=run_config)
+    corpus = CorpusSnapshot.inspect(config.corpus_dir) if run_config.generator is not None else None
+    config = await _resolve_models(config, judge_transport)
+    run_config = config.run
     if corpus is not None:
         extra_identity = _e2e_identity(config, corpus)
-    elif source is not None:
-        extra_identity = {name: source.identity[name]
-                          for name in ("e2e_strategy", "corpus", "embedding", "tools_sha256", "agent_resources")}
     else:
         extra_identity = {"e2e_strategy": config.strategy, "tools_sha256": canonical_hash(CONCLUSION_TOOLS)}
+        if source is not None:
+            for name in ("corpus", "embedding", "tools_sha256", "agent_resources", "irac_endpoints"):
+                if name in source.identity:
+                    extra_identity[name] = source.identity[name]
     protocol = judge_protocol(e2e=True)
     snapshot = make_snapshot(
         run_config, digest, len(samples), selected, source, metric=CMDRS_METRIC,
@@ -234,22 +269,36 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
     run_config = config.run
     targets = list(journal.samples.values())
     missing = len(targets) - len(journal.generations)
-    worker_count = min(config.workers, run_config.generator.concurrency, missing) if run_config.mode == "full" else 0
+    worker_count = min(config.workers, missing) if config.stage_endpoints else (
+        min(config.workers, run_config.generator.concurrency, missing) if run_config.generator else 0
+    )
+    secrets = (config.embedding_key, *(endpoint.api_key for endpoint in config.stage_endpoints.values()))
     with ExitStack() as stack:
         pool = _start_workers(stack, config, identity, skill, worker_count) if worker_count else None
         gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="E2E agent",
                                           position=0, unit="case", dynamic_ncols=True, disable=None)) if pool else None
+        generated = 0
+
+        async def generate(sample):
+            nonlocal generated
+            # The worker receives only the visible facts, never a dataset row.
+            result = await asyncio.wrap_future(pool.submit(run_worker, sample.model_input["facts_clean"], sample.doc_name))
+            _save_attempt(journal, sample, result)
+            gen_bar.set_postfix(saved=len(journal.generations), refresh=False)
+            gen_bar.update()
+            generated += 1
+            if run_config.mode == "generate-only" and generated % run_config.batch_size == 0:
+                summarize("running")
+
+        if run_config.mode == "generate-only":
+            pending = [sample for sample in targets if sample.doc_name not in journal.generations]
+            await bounded_map(pending, worker_count, generate)
+            return
+
         judge_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.evaluations), desc="CMDRS Judge",
                                             position=int(pool is not None), unit="case", dynamic_ncols=True, disable=None))
         async with EvaluationClient(run_config, run_config.judge, "evaluation", journal.logger, judge_transport,
-                                    extra_redaction_keys=(config.embedding_key,)) as judge:
-            async def generate(sample):
-                # The worker receives only the visible facts, never a dataset row.
-                result = await asyncio.wrap_future(pool.submit(run_worker, sample.model_input["facts_clean"], sample.doc_name))
-                _save_attempt(journal, sample, result)
-                gen_bar.set_postfix(saved=len(journal.generations), refresh=False)
-                gen_bar.update()
-
+                                    extra_redaction_keys=secrets) as judge:
             async def evaluate(sample):
                 await evaluate_sample(sample, journal, judge, protocol)
                 judge_bar.set_postfix(saved=len(journal.evaluations), refresh=False)

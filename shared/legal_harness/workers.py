@@ -86,7 +86,8 @@ def agent_identity(config, corpus, run, tools) -> dict:
 def _init_worker(database, client_options, task, task_options) -> None:
     global _worker_database, _worker_client, _worker_task, _worker_options
     _worker_database = database
-    _worker_client = ChatClient(**client_options)
+    clients = {stage: ChatClient(**options) for stage, options in client_options.items()}
+    _worker_client = clients[None] if None in clients else clients
     _worker_task = task
     _worker_options = task_options
 
@@ -96,28 +97,32 @@ def run_worker(prompt: str, sample_id: str) -> dict:
 
 
 def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, skill: str,
-                        worker_count: int, task, *, redaction_keys: tuple[str, ...] = ()) -> ProcessPoolExecutor:
+                        worker_count: int, task, *, redaction_keys: tuple[str, ...] = (),
+                        stage_endpoints=None) -> ProcessPoolExecutor:
     if find_spec("faiss") is None:
         raise ValueError(f"FAISS is required for legal retrieval. Install it with "
                          f"{shlex.quote(sys.executable)} -m pip install 'faiss-cpu>=1.7.4,<2'")
-    endpoint = run.generator
     context = multiprocessing.get_context("spawn")
-    pacer = RequestPacer(context, endpoint.requests_per_minute) if endpoint.requests_per_minute else None
     manager = stack.enter_context(CorpusManager(ctx=context))
     embedding = {"base_url": config.embedding_url, "model": embedding_model, "api_key": config.embedding_key,
                  "timeout": config.embedding_timeout, "max_retries": run.api_max_retries, "backoff": run.retry_backoff}
     database = manager.database(str(config.corpus_dir), embedding, config.search_threads)
-    client_options = {
-        "base_url": endpoint.base_url, "model": endpoint.model, "api_key": endpoint.api_key,
-        "timeout": run.api_timeout, "max_tokens": endpoint.max_output_tokens, "extra_body": endpoint.parameters,
-        "context_window": endpoint.context_window,
-        "token_count_url": config.token_count_url,
-        "token_count_key": config.token_count_key,
-        "token_count_mode": config.token_count_mode,
-        "wait_for_request": pacer.wait if pacer is not None else None,
-        "max_retries": run.api_max_retries, "backoff": run.retry_backoff, "reasoning_field": config.reasoning_field,
-        "redaction_keys": (config.embedding_key, *redaction_keys),
-    }
+    endpoints = stage_endpoints or {None: run.generator}
+    client_options = {}
+    for stage, endpoint in endpoints.items():
+        pacer = RequestPacer(context, endpoint.requests_per_minute) if endpoint.requests_per_minute else None
+        client_options[stage] = {
+            "base_url": endpoint.base_url, "model": endpoint.model, "api_key": endpoint.api_key,
+            "timeout": run.api_timeout, "max_tokens": endpoint.max_output_tokens, "extra_body": endpoint.parameters,
+            "context_window": endpoint.context_window,
+            "token_count_url": config.token_count_url,
+            "token_count_key": config.token_count_key,
+            "token_count_mode": config.token_count_mode,
+            "wait_for_request": pacer.wait if pacer is not None else None,
+            "request_slot": context.BoundedSemaphore(endpoint.concurrency) if stage is not None else None,
+            "max_retries": run.api_max_retries, "backoff": run.retry_backoff, "reasoning_field": config.reasoning_field,
+            "redaction_keys": (config.embedding_key, *redaction_keys),
+        }
     task_options = {"skill": skill, "workspace_root": run.run_dir / "workspaces", "max_steps": config.max_steps,
                     "context_window": config.context_window, "save_reasoning": config.save_reasoning,
                     "score_max_tokens": config.chunk_score_max_tokens,

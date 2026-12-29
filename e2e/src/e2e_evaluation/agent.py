@@ -16,6 +16,8 @@ from shared.legal_harness.context_management import (
 from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession
 from shared.legal_harness.session import context_error_status, conversation_log, dispatch_calls, session_metrics
 
+from .irac import CONSULT_TOOL, IRACRouting, STAGE_TOOLS
+
 FINALIZATION_INSTRUCTION = (
     "Ngân sách sử dụng công cụ đã kết thúc. Không tiếp tục gọi công cụ hoặc tìm kiếm thêm thông tin. "
     "Dựa trên tình tiết đầu vào, các thông tin đã thu thập và kết quả xử lý trước đó, hãy tiếp tục và hoàn thành "
@@ -31,13 +33,19 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
              trajectory_root: Path | None = None, sample_id: str | None = None) -> dict:
     if not isinstance(facts, str) or not facts.strip():
         raise ValueError("E2E agent requires non-blank facts_clean")
+    routing = IRACRouting(agent) if isinstance(agent, dict) else None
+    if routing:
+        agent = routing.agents[routing.stage]
     session = ToolSession(database, workspace_root, uuid4().hex, allowed_tools=CONCLUSION_TOOL_NAMES)
     messages = [{"role": "system", "content": skill}, {"role": "user", "content": facts}]
     trajectory = trajectory_root / f"{session.workspace.name}.jsonl.gz" if trajectory_root is not None else None
-    context = ContextController(agent, messages, CONCLUSION_TOOLS, context_window=context_window,
+    context = ContextController(agent, messages, STAGE_TOOLS["R"] if routing else CONCLUSION_TOOLS,
+                                context_window=context_window,
                                 score_max_tokens=score_max_tokens, compaction_max_tokens=compaction_max_tokens,
                                 trajectory=trajectory, sample_id=sample_id, save_reasoning=save_reasoning,
                                 verbosity=verbosity)
+    if routing:
+        routing.enter(context, initial=True)
     trace = []
     started = time.monotonic()
     status, error, failure_type, answer = "max_steps", "Final step returned a tool call", "model", None
@@ -45,7 +53,14 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
     for step in range(1, max_steps + 1):
         if verbosity:
             print(f"E2E agent step {step}/{max_steps} | {session.workspace.name}", file=sys.stderr, flush=True)
-        if step == max_steps:
+        steps_left = max_steps - step
+        if routing:
+            active_tools = routing.tools(steps_left)
+            suffix = ()
+            if not active_tools and routing.stage != "I":
+                suffix = ({"role": "user", "content": f"Hoàn thành riêng bước {routing.stage} theo mục 5 "
+                                                      "với thông tin đã có trong hội thoại."},)
+        elif not steps_left:
             active_tools = []
             suffix = ({"role": "user", "content": FINALIZATION_INSTRUCTION},)
         else:
@@ -73,13 +88,22 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
         if not tool_calls:
             text = assistant["content"].strip()
             if text:
+                if routing and not routing.finish(context):
+                    continue
                 status, error, answer = "answered", None, redact(text, keys)
             else:
                 status, error = "empty_answer", "Agent returned no final message.content"
             break
-        if not active_tools:
+        if routing:
+            names = {call["function"]["name"] for call in tool_calls}
+            if names.difference(tool["function"]["name"] for tool in active_tools):
+                status, error = "incomplete_response", f"Agent requested a tool unavailable during step {routing.stage}"
+                break
+            if CONSULT_TOOL in names:
+                routing.consult(context, tool_calls, step=step)
+                continue
+        elif not active_tools:
             break
-
         try:
             dispatch_calls(session, tool_calls, step, keys, trace, context)
         except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
@@ -87,10 +111,13 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
             break
 
     steps = sum(message["role"] == "assistant" for message in context.audit)
+    conversation = conversation_log(context, trace)
+    if routing:
+        conversation["irac_consultations"] = routing.consultations
     return redact_json({
         "status": status, "failure_type": None if error is None else failure_type, "error": error,
         "answer": answer, "calls": context.requests, "metrics": session_metrics(trace, context, steps, started),
         "workspace": session.workspace.relative_to(workspace_root.parent).as_posix(),
-        "conversation": conversation_log(context, trace),
+        "conversation": conversation,
         **({"trajectory": trajectory.relative_to(workspace_root.parent).as_posix()} if context.has_trajectory else {}),
     }, keys)

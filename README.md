@@ -143,7 +143,7 @@ RESULTS_JSONL="${BENCHMARK_ROOT:-/workspace/storage-shared/nlp/projects/vt-legal
 
 ## E2E-Free và E2E-IRAC
 
-Thử nghiệm [IRAC ablation](ablation/README.md) chạy tuần tự bốn endpoint cho I, R, A và C rồi chấm kết luận trên cùng dataset và rubric CMDRS.
+Thử nghiệm [IRAC ablation](ablation/README.md) dùng chung pipeline E2E-IRAC và chọn endpoint theo lượt I, R, A và C trong cùng hội thoại. Bước R tra cứu legal corpus, và Judge chấm kết luận C theo rubric CMDRS.
 
 Cả hai chế độ dùng `skill_judicial_conclusion_free.md` làm system prompt nền, gồm nguyên tắc pháp lý, mô tả công cụ và yêu cầu về câu trả lời cuối. Free tự chọn cách giải và quyết định khi nào cần tra cứu. IRAC nối thêm `skill_judicial_conclusion_irac.md`, hướng dẫn xác định vấn đề, truy xuất và đọc căn cứ pháp luật, áp dụng luật vào tình tiết rồi kết luận. Bước R yêu cầu tra cứu khi công cụ còn khả dụng. Hai chế độ chạy cùng agent loop, Judge, tool schemas, corpus, retry và ngân sách khi dùng cùng cấu hình. Thứ tự lấy mẫu theo JSONL, còn artifacts được ghi khi từng worker hoàn thành. Judge chấm kết luận cuối theo cùng rubric CMDRS và dùng gold issues, rules, application làm tham chiếu.
 

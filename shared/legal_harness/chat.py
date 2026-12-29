@@ -1,6 +1,7 @@
 """Native OpenAI-compatible chat and tool message normalization from Lebench."""
 
 import json
+from contextlib import nullcontext
 from uuid import uuid4
 
 from shared.evaluation.api import RequestFailure, completion_message, response_usage
@@ -110,7 +111,8 @@ def assistant_message(raw):
 class ChatClient:
     def __init__(self, base_url, model, api_key="EMPTY", timeout=600, max_tokens=4096, extra_body=None,
                  max_retries=3, backoff=2, reasoning_field="omit", redaction_keys=(), context_window=None,
-                 token_count_url="", token_count_key=None, wait_for_request=None, token_count_mode="tokenizer"):
+                 token_count_url="", token_count_key=None, wait_for_request=None, token_count_mode="tokenizer",
+                 request_slot=None):
         if extra_body is None:
             extra_body = {}
         if not isinstance(extra_body, dict):
@@ -125,6 +127,7 @@ class ChatClient:
         self.token_count_key = api_key if token_count_key is None else token_count_key
         self.token_count_source = "estimated_utf8" if token_count_mode == "estimate" else "vllm_tokenize"
         self.wait_for_request = wait_for_request
+        self.request_slot = request_slot
         self.timeout, self.max_tokens = timeout, max_tokens
         self.context_window = context_window
         self.extra_body = dict(extra_body)
@@ -190,6 +193,8 @@ class ChatClient:
                 raise ValueError("Invalid Chat Completions finish_reason or missing native tool calls")
             return assistant
 
-        return post_json(self.url, payload, api_key=self.api_key, timeout=self.timeout, max_retries=self.max_retries,
-                         backoff=self.backoff, validate=validate, keys=self.redaction_keys,
-                         context_window=self.context_window, on_request=on_request, before_request=self.wait_for_request)
+        with self.request_slot if self.request_slot is not None else nullcontext():
+            return post_json(self.url, payload, api_key=self.api_key, timeout=self.timeout, max_retries=self.max_retries,
+                             backoff=self.backoff, validate=validate, keys=self.redaction_keys,
+                             context_window=self.context_window, on_request=on_request,
+                             before_request=self.wait_for_request)

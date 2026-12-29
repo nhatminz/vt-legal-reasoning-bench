@@ -23,7 +23,7 @@ DEFAULT_BATCH_SIZE = 30
 DEFAULT_AGENT_MAX_OUTPUT_TOKENS = 128 * 1024
 DEFAULT_AGENT_CONCURRENCY = 100
 DEFAULT_AGENT_BATCH_SIZE = 100
-LEGAL_AGENT_TASKS = {"e2e", "RuleRecall"}
+LEGAL_AGENT_TASKS = {"e2e", "RuleRecall", "ablation"}
 TEXT_JUDGE_TASKS = {"LegalApplication", "LegalConclusion"}
 DEEPSEEK_EFFORTS = {"low": 25, "high": 50, "xhigh": 75, "max": 100}
 THINKING_FIELDS = {"thinking", "enable_thinking", "reasoning_effort"}
@@ -244,7 +244,7 @@ class Endpoint:
         response_format = None
         if judge:
             template = parameters.get("chat_template_kwargs", {})
-            if (task == "e2e" and model == JUDGE_MODEL
+            if (task in {"e2e", "ablation"} and model == JUDGE_MODEL
                     and "JUDGE_THINKING_MODE" not in env and "JUDGE_REASONING_EFFORT" not in env
                     and THINKING_FIELDS.isdisjoint(template) and THINKING_FIELDS.isdisjoint(parameters)):
                 parameters["chat_template_kwargs"] = {
@@ -312,7 +312,7 @@ class JudgeRunConfig:
         if mode == "rejudge":
             mode = "judge-only"
         modes = {"full", "judge-only", "validate-only"}
-        if task in TEXT_JUDGE_TASKS:
+        if task in TEXT_JUDGE_TASKS or task == "ablation":
             modes.add("generate-only")
         if mode not in modes:
             raise ValueError(f"MODE must be one of: {', '.join(sorted(modes))} (rejudge aliases judge-only)")
@@ -330,7 +330,7 @@ class JudgeRunConfig:
             integer(env, "BATCH_SIZE", DEFAULT_AGENT_BATCH_SIZE if task in LEGAL_AGENT_TASKS else DEFAULT_BATCH_SIZE),
             Endpoint.from_env(env, "GENERATOR", task) if mode in {"full", "generate-only"} else None,
             Endpoint.from_env(env, "JUDGE", task) if mode in {"full", "judge-only"} else None,
-            seconds(env, "API_TIMEOUT_SECONDS", 600 if task == "e2e" else 1800),
+            seconds(env, "API_TIMEOUT_SECONDS", 600 if task in {"e2e", "ablation"} else 1800),
             integer(env, "API_MAX_RETRIES", 3, minimum=0),
             integer(env, "JUDGE_JSON_RETRIES", 5, minimum=0),
             seconds(env, "RETRY_BACKOFF_SECONDS", 2, zero_allowed=True),

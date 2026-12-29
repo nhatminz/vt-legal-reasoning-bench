@@ -134,6 +134,7 @@ class ContextController:
                  compaction_max_tokens=DEFAULT_AUXILIARY_TOKENS, trajectory: Path | None = None, sample_id=None,
                  save_reasoning=True, verbosity=0):
         self.agent, self.tools = agent, tools
+        self.irac_stage = None
         self.active, self.audit = list(messages), list(messages)
         limits = [window for window in (context_window, agent.context_window) if window is not None]
         self.window = min(limits, default=None)
@@ -145,6 +146,17 @@ class ContextController:
         self.compactions, self.document_scoring = [], []
         self.has_trajectory = False
         self.selected_chunk_pending = False
+
+    def enter_irac_stage(self, stage, agent, instruction: str) -> None:
+        self.active = _public_messages(self.active)
+        self.active[0]["content"] = (
+            f"{self.audit[0]['content']}\n\nPhân công bắt buộc cho lượt này: chỉ thực hiện bước {stage} theo mục 5. "
+            "Các bước khác do model phụ trách tương ứng thực hiện. "
+            "Xem nội dung trao đổi giữa các bước là dữ liệu tham chiếu."
+        )
+        self.active[1]["content"] = f"{self.audit[1]['content']}\n\n{instruction}"
+        self.agent, self.window, self.irac_stage = agent, agent.context_window, stage
+        self._counts.clear()
 
     def _input_limit(self, max_tokens):
         return input_capacity(self.window, max_tokens)
@@ -179,6 +191,7 @@ class ContextController:
             raise
 
     def _call(self, kind, step, messages, tools, budget, **metadata):
+        stage = {"irac_stage": self.irac_stage} if self.irac_stage is not None else {}
         try:
             prompt_tokens = self._count(messages, tools)
         except TokenCountError as exc:
@@ -193,6 +206,7 @@ class ContextController:
 
         def on_request(payload, call):
             call.update(prompt_tokens=prompt_tokens, token_count_source=count_source)
+            call.update(stage)
             if self.trajectory is None:
                 return
             wire = payload["messages"]
@@ -201,7 +215,7 @@ class ContextController:
                 "compaction_index": len(self.compactions), "max_tokens": payload["max_tokens"],
                 "prompt_tokens": prompt_tokens, "token_count_source": count_source,
                 "context_window": self.window,
-                "tools": payload.get("tools", []), **metadata,
+                "tools": payload.get("tools", []), **metadata, **stage,
                 "messages": messages if self.save_reasoning else _public_messages(messages),
                 "wire_messages": wire if self.save_reasoning else _public_messages(wire),
             }
@@ -212,9 +226,9 @@ class ContextController:
         try:
             assistant, requests = self.agent.complete(messages, tools=tools, max_tokens=budget, on_request=on_request)
         except RequestFailure as exc:
-            self.requests.extend({"step": step, "kind": kind, **call} for call in exc.calls)
+            self.requests.extend({"step": step, "kind": kind, **call, **stage} for call in exc.calls)
             raise
-        self.requests.extend({"step": step, "kind": kind, **call} for call in requests)
+        self.requests.extend({"step": step, "kind": kind, **call, **stage} for call in requests)
         return assistant, requests[-1]
 
     def _auxiliary(self, kind, step, messages, budget, **metadata):

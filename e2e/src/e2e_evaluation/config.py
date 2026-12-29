@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from shared.evaluation.config import JudgeRunConfig
+from shared.evaluation.config import Endpoint, JudgeRunConfig
 from shared.legal_harness.config import AgentSettings
 
 
@@ -13,6 +13,11 @@ class E2EConfig(AgentSettings):
     run: JudgeRunConfig
     strategy: str
     corpus_dir: Path
+    stage_endpoints: dict[str, Endpoint] = field(default_factory=dict)
+
+    @property
+    def mode(self) -> str:
+        return self.run.mode
 
     @property
     def run_id(self) -> str:
