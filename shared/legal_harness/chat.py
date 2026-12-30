@@ -4,7 +4,7 @@ import json
 from contextlib import nullcontext
 from uuid import uuid4
 
-from shared.evaluation.api import RequestFailure, completion_message, response_usage
+from shared.evaluation.api import RequestFailure, TRUNCATED_FINISH_REASONS, completion_message, response_usage
 from shared.evaluation.config import REQUEST_FIELDS, api_base_url
 from shared.evaluation.context import output_token_budget
 
@@ -185,6 +185,9 @@ class ChatClient:
             if (not {"content", "reasoning", "reasoning_content", "tool_calls", "refusal"}.intersection(message)
                     and finish in {None, "stop"}):
                 raise ValueError("Chat response is missing assistant content")
+            # A provider may stop mid-tool-call. Retain the finish reason and any text for repair.
+            if finish in TRUNCATED_FINISH_REASONS:
+                message = {key: value for key, value in message.items() if key != "tool_calls"}
             assistant = assistant_message(message)
             call.update(finish_reason=finish, usage=response_usage(envelope))
             if (finish not in {None, "stop", "length", "max_tokens", "max_output_tokens",

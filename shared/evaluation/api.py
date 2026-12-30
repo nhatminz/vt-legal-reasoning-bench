@@ -123,11 +123,14 @@ def completion_message(envelope) -> tuple[dict, str | None]:
 
 
 class RequestFailure(RuntimeError):
-    def __init__(self, kind: str, message: str, calls: list[dict], *, failure_type: str = "technical"):
+    def __init__(self, kind: str, message: str, calls: list[dict], failure_type: str = "technical"):
         super().__init__(message)
         self.kind = kind
         self.calls = calls
         self.failure_type = failure_type
+
+    def __reduce__(self):
+        return type(self), (self.kind, str(self), self.calls, self.failure_type)
 
 
 class EvaluationClient:

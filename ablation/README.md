@@ -9,6 +9,8 @@ Ablation chạy bằng pipeline E2E-IRAC, dùng cùng system prompt nền, dữ 
 
 Bất kỳ bước nào cũng có thể gọi `ask_irac` để hỏi một trong ba bước còn lại bằng `target_stage` và `question`. Bước được hỏi trả lời theo vai trò của mình, sau đó runner tiếp tục đúng lượt đã hỏi. Câu hỏi có thể lồng nhau và dùng chung ngân sách `MAX_STEPS` của vụ việc. Công cụ tra cứu corpus chỉ cấp cho R và Judge chỉ chấm kết luận ở lượt C chính.
 
+Trước khi sinh, runner thử embedding một truy vấn, tìm bằng FAISS và đọc một văn bản. Lỗi hạ tầng retrieval trong lúc sinh được ghi là lỗi kỹ thuật của mẫu. Tool sai quyền, tham số sai và ID không tồn tại trả lỗi cho model để sửa lượt gọi. Khi nội dung trả về rỗng, runner thử lại cùng vai trò tối đa hai lần. Hội thoại lưu lý do repair, lượt gọi và token usage.
+
 ## Chạy thử
 
 Điền tên model đúng như server đã serve. Có thể sửa mặc định trong script hoặc ghi đè bằng biến môi trường.

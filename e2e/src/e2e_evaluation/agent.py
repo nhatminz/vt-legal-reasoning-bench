@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from uuid import uuid4
 
@@ -25,6 +26,44 @@ FINALIZATION_INSTRUCTION = (
     "Đưa ra câu trả lời cuối cùng đầy đủ, nhất quán và đúng định dạng yêu cầu. "
     "Không dừng lại ở một bước trung gian và không trả về câu trả lời rỗng."
 )
+
+_REPAIRS = {
+    "empty_answer": (2, "Phản hồi trước thiếu nội dung văn bản. Tiếp tục đúng bước hiện tại và ghi kết quả "
+                        "vào câu trả lời hiển thị. Nếu cần, sử dụng công cụ đang khả dụng."),
+    "truncated_response": (1, "Phản hồi trước bị cắt do hết ngân sách token. Hãy hoàn thành đúng bước hiện tại "
+                              "bằng câu trả lời ngắn gọn hơn, giữ các thông tin quyết định."),
+    "tool_budget_exhausted": (1, "Ngân sách công cụ đã hết. Hoàn thành riêng bước hiện tại bằng văn bản không rỗng "
+                                 "dựa trên thông tin đã có."),
+}
+
+
+def _routed_turn(context, session, trace, step, keys, tools, suffix):
+    """Repair a turn on the active model without advancing the IRAC route."""
+    attempts = Counter()
+    reason = None
+    while True:
+        repair = ({"role": "user", "content": _REPAIRS[reason][1]},) if reason else ()
+        assistant, request = context.agent_call(step, tools=tools, suffix=(*suffix, *repair), repair_reason=reason)
+        finish = request["finish_reason"]
+        if context_overflow_message(request["usage"], context.window):
+            return assistant, request
+        calls = assistant.get("tool_calls", [])
+        if finish in TRUNCATED_FINISH_REASONS:
+            reason = "truncated_response"
+        elif calls and not tools:
+            reason = "tool_budget_exhausted"
+        elif finish in {None, "stop"} and not calls and not assistant["content"].strip():
+            reason = "empty_answer"
+        else:
+            return assistant, request
+        if attempts[reason] >= _REPAIRS[reason][0]:
+            return assistant, request
+        attempts[reason] += 1
+        if reason == "tool_budget_exhausted":
+            context.append(assistant)
+            dispatch_calls(session, calls, step, keys, trace, context, allowed_tools=())
+        else:
+            context.audit.append(assistant)
 
 
 def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, max_steps: int,
@@ -56,17 +95,20 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
         steps_left = max_steps - step
         if routing:
             active_tools = routing.tools(steps_left)
-            suffix = ()
-            if not active_tools and routing.stage != "I":
-                suffix = ({"role": "user", "content": f"Hoàn thành riêng bước {routing.stage} theo mục 5 "
-                                                      "với thông tin đã có trong hội thoại."},)
+            suffix = () if active_tools else (
+                {"role": "user", "content": f"Hoàn thành riêng bước {routing.stage} theo mục 5 bằng văn bản "
+                                            "không rỗng, dựa trên thông tin đã có trong hội thoại."},
+            )
         elif not steps_left:
             active_tools = []
             suffix = ({"role": "user", "content": FINALIZATION_INSTRUCTION},)
         else:
             active_tools, suffix = CONCLUSION_TOOLS, ()
         try:
-            assistant, request = context.agent_call(step, tools=active_tools, suffix=suffix)
+            if routing:
+                assistant, request = _routed_turn(context, session, trace, step, keys, active_tools, suffix)
+            else:
+                assistant, request = context.agent_call(step, tools=active_tools, suffix=suffix)
         except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
             status, error, failure_type = context_error_status(exc), str(exc), "technical"
             break
@@ -80,6 +122,8 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
             break
         if finish in TRUNCATED_FINISH_REASONS:
             status, error = "output_budget_failure", "Agent completion reached the output token budget"
+            if routing:
+                error += " after the concise-response repair"
             break
         if finish not in {"stop", "tool_calls", None}:
             status, error = "incomplete_response", f"Agent completion ended with {finish}"
@@ -93,21 +137,28 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
                 status, error, answer = "answered", None, redact(text, keys)
             else:
                 status, error = "empty_answer", "Agent returned no final message.content"
+                if routing:
+                    error += " after two retries"
             break
+        allowed = None
         if routing:
+            allowed = {tool["function"]["name"] for tool in active_tools}
             names = {call["function"]["name"] for call in tool_calls}
-            if names.difference(tool["function"]["name"] for tool in active_tools):
-                status, error = "incomplete_response", f"Agent requested a tool unavailable during step {routing.stage}"
-                break
-            if CONSULT_TOOL in names:
+            if CONSULT_TOOL in names and names <= allowed:
                 routing.consult(context, tool_calls, step=step)
                 continue
         elif not active_tools:
             break
         try:
-            dispatch_calls(session, tool_calls, step, keys, trace, context)
+            dispatch_calls(session, tool_calls, step, keys, trace, context, allowed_tools=allowed)
         except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
             status, error, failure_type = context_error_status(exc), str(exc), "technical"
+            break
+        except RequestFailure as exc:
+            status, error, failure_type = exc.kind, str(exc), exc.failure_type
+            break
+        if routing and not active_tools:
+            status, error = "incomplete_response", f"Agent requested a tool unavailable during step {routing.stage} after repair"
             break
 
     steps = sum(message["role"] == "assistant" for message in context.audit)

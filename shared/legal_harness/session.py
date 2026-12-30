@@ -10,42 +10,72 @@ from shared.evaluation.storage import strict_json
 
 from .chat import TokenCountError
 from .context_management import AuxiliaryModelError, ContextBudgetError
-from .harness import tool_metrics
+from .harness import RETRIEVAL_TOOLS, ToolArgumentError, tool_metrics
 
-_RETRIEVAL_TOOLS = {"search_legal_rules", "get_legal_rule", "check_validity", "check_relationship"}
 _TOOL_FILE_FIELDS = {"create_file": ("path", "content"), "append_file": ("path", "content"), "read_file": ("path",)}
-CONTEXT_COUNTERS = ("llm_requests", "chunk_scoring_calls", "compactions", "compaction_calls")
+CONTEXT_COUNTERS = ("llm_requests", "chunk_scoring_calls", "compactions", "compaction_calls", "repair_calls")
 
 
-def dispatch_calls(session, calls, step, keys, trace, context) -> None:
+def dispatch_calls(session, calls, step, keys, trace, context, *, allowed_tools=None) -> None:
     for index, call in enumerate(calls):
         function = call["function"]
         action = function["name"]
         started = time.monotonic()
+        if allowed_tools is not None and action not in allowed_tools:
+            detail = "Công cụ này không khả dụng ở lượt hiện tại."
+            if action in RETRIEVAL_TOOLS and context.irac_stage != "R":
+                detail = "Chỉ R được tra cứu luật trực tiếp. Dùng ask_irac để hỏi R nếu còn ngân sách công cụ."
+            _record_tool(trace, context, step, call, {"error": detail, "error_type": "tool_not_allowed"}, started)
+            continue
         try:
-            arguments = strict_json(function["arguments"])
-            if action not in session.allowed_tools or not isinstance(arguments, dict):
-                raise ValueError("Unknown tool or invalid arguments")
-            if session.submitted is not None:
-                raise ValueError("Task has already been submitted")
+            arguments = _tool_arguments(session, function)
             for field in _TOOL_FILE_FIELDS.get(action, ()):
                 if isinstance(arguments.get(field), str):
                     arguments[field] = redact(arguments[field], keys)
             observation = session.dispatch(action, arguments)
-        except RequestFailure as exc:
-            observation = {"error": redact(str(exc), keys), "error_type": exc.kind}
+        except ToolArgumentError as exc:
+            detail = redact(str(exc), keys)
+            observation = ({"error": f"ValueError: {detail}"} if allowed_tools is None
+                           else {"error": detail, "error_type": "invalid_tool_arguments"})
         except Exception as exc:
-            observation = {"error": redact(f"{type(exc).__name__}: {exc}", keys)}
+            if isinstance(exc, RequestFailure):
+                observation = {"error": redact(str(exc), keys), "error_type": exc.kind}
+            else:
+                observation = {"error": redact(f"{type(exc).__name__}: {exc}", keys)}
+            if allowed_tools is not None and action in RETRIEVAL_TOOLS:
+                attempts = exc.calls if isinstance(exc, RequestFailure) else []
+                cause = observation.get("error_type", type(exc).__name__)
+                detail = f"{action} failed ({cause}): {observation['error']}"
+                _record_tool(trace, context, step, call,
+                             {**observation, "failure_type": "technical", "attempts": attempts}, started)
+                _skip_calls(calls[index + 1:], context, "Skipped after a retrieval infrastructure failure")
+                raise RequestFailure("retrieval_error", detail, attempts) from exc
         if action == "get_legal_rule":
             try:
                 observation = context.score_large_document(observation, step=step, call_id=call["id"])
             except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
                 failure = {"error": redact(str(exc), keys), "error_type": context_error_status(exc)}
                 _record_tool(trace, context, step, call, failure, started)
-                for skipped in calls[index + 1:]:
-                    context.append_tool_result(skipped["id"], {"error": "Skipped after context handling failed"})
+                _skip_calls(calls[index + 1:], context, "Skipped after context handling failed")
                 raise
         _record_tool(trace, context, step, call, observation, started)
+
+
+def _tool_arguments(session, function):
+    try:
+        arguments = strict_json(function["arguments"])
+    except (ValueError, RecursionError) as exc:
+        raise ToolArgumentError(str(exc)) from exc
+    if function["name"] not in session.allowed_tools or not isinstance(arguments, dict):
+        raise ToolArgumentError("Unknown tool or invalid arguments")
+    if session.submitted is not None:
+        raise ToolArgumentError("Task has already been submitted")
+    return arguments
+
+
+def _skip_calls(calls, context, reason):
+    for call in calls:
+        context.append_tool_result(call["id"], {"error": reason})
 
 
 def _record_tool(trace, context, step, call, observation, started):
@@ -64,10 +94,11 @@ def session_metrics(trace, context, llm_steps: int, started: float) -> dict:
     return {
         **tool_metrics(trace), "llm_steps": llm_steps,
         "llm_requests": len(context.requests), "compactions": len(context.compactions),
-        "compaction_calls": sum(call["kind"] == "compaction" for call in context.requests),
+        "compaction_calls": sum(call["kind"].startswith("compaction") for call in context.requests),
+        "repair_calls": sum("repair_reason" in call for call in context.requests),
         "chunk_scoring_calls": sum(call["kind"].startswith("chunk_scoring") for call in context.requests),
         "tool_counts": dict(Counter(row["action"] for row in trace)),
-        "retrieval_errors": sum(row["action"] in _RETRIEVAL_TOOLS and "error" in row["observation"] for row in trace),
+        "retrieval_errors": sum(row["action"] in RETRIEVAL_TOOLS and "error" in row["observation"] for row in trace),
         "latency_seconds": time.monotonic() - started,
         "token_usage": {key: sum(call.get("usage", {}).get(key, 0) for call in context.requests) for key in TOKEN_FIELDS},
     }

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from shared.evaluation.storage import strict_json
 
-PARSER_VERSION = "2"
+PARSER_VERSION = "3"
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
 NON_ANSWER_FINISH_REASONS = frozenset({"content_filter", "tool_calls", "function_call"})
 
@@ -75,9 +75,12 @@ def _candidate(text: str, valid_labels: Collection[str], strategy: str | None = 
 
 
 def _without_reasoning(text: str) -> str:
+    tags = list(_TRACE.finditer(text))
+    if len(tags) == 1 and tags[0][1] == "/" and tags[0][2].lower() == "think":
+        return text[tags[0].end():]
     parts, stack = [], []
     end = 0
-    for tag in _TRACE.finditer(text):
+    for tag in tags:
         if not stack:
             parts.append(text[end:tag.start()])
         name = tag[2].lower()

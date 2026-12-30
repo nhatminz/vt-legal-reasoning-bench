@@ -12,6 +12,7 @@ from tqdm import tqdm
 from shared.evaluation.storage import strict_json
 
 from .corpus import corpus_manifest, require_corpus, shard_paths
+from .harness import ToolArgumentError
 
 
 def _date(value):
@@ -65,7 +66,7 @@ class HFDocumentDatabase:
     def _row(self, rule_id):
         position = self.positions.get(str(rule_id))
         if position is None:
-            raise ValueError('Unknown rule_id')
+            raise ToolArgumentError('Unknown rule_id')
         shard, offset = divmod(position, self.shard_rows)
         path = self.shards[shard]
         with gzip.open(path, 'rt', encoding='utf-8') as stream:
@@ -79,9 +80,9 @@ class HFDocumentDatabase:
 
     def search(self, query, top_k=5):
         if not isinstance(query, str) or not query.strip() or len(query) > 4096:
-            raise ValueError('query must be nonempty text of at most 4096 characters')
+            raise ToolArgumentError('query must be nonempty text of at most 4096 characters')
         if type(top_k) is not int or not 1 <= top_k <= 20:
-            raise ValueError('top_k must be between 1 and 20')
+            raise ToolArgumentError('top_k must be between 1 and 20')
         prefix = self.manifest.get('query_prefix', 'query: ')
         vector = np.asarray(self.embedder.embed([prefix + query]), dtype=np.float32)
         if vector.ndim != 2 or vector.shape[0] != 1 or vector.shape[1] < self.index.d:
@@ -109,9 +110,9 @@ class HFDocumentDatabase:
         try:
             left, right = date.fromisoformat(start), date.fromisoformat(end)
         except (TypeError, ValueError) as exc:
-            raise ValueError('start and end must be ISO YYYY-MM-DD dates') from exc
+            raise ToolArgumentError('start and end must be ISO YYYY-MM-DD dates') from exc
         if left > right:
-            raise ValueError('start must be on or before end')
+            raise ToolArgumentError('start must be on or before end')
         raw_effective, raw_expiration = row.get('ngay_co_hieu_luc'), row.get('ngay_het_hieu_luc')
         try:
             effective, expiration = _date(raw_effective), _date(raw_expiration)

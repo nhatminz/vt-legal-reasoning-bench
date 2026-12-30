@@ -17,6 +17,7 @@ from e2e_evaluation.pipeline import run, strategy_prompt
 from irac_ablation.config import load_config
 from shared.evaluation.storage import atomic_jsonl, read_hashed_jsonl
 from shared.legal_harness.context_management import ContextController
+from shared.legal_harness.workers import PREFLIGHT_QUERY, RetrievalPreflightError
 
 FACTS = "Tình tiết riêng của vụ việc."
 SOURCE = "Điều 7. Quy phạm từ corpus"
@@ -84,7 +85,8 @@ def benchmark(tmp_path):
 @pytest.fixture
 def models():
     observed, errors = [], []
-    options = {"consult": False, "fail_conclusion": False, "wrong_role": False}
+    options = {"consult": False, "fail_conclusion": False, "wrong_role": False, "empty_a": 0,
+               "truncate_c": False, "embedding_failure": None, "invalid_retrieval": False}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -105,8 +107,12 @@ def models():
             if self.path == "/tokenize":
                 return 200, {"count": 900, "max_model_len": 16384}
             if self.path == "/v1/embeddings":
-                assert body["model"] == "fixture-embedder" and body["input"] == ["query: tìm Điều 7"]
-                observed.append("embedding")
+                assert body["model"] == "fixture-embedder"
+                assert body["input"] in (["query: tìm Điều 7"], [f"query: {PREFLIGHT_QUERY}"])
+                kind = "embedding" if body["input"] == ["query: tìm Điều 7"] else "preflight"
+                observed.append(kind)
+                if options["embedding_failure"] == kind:
+                    return 503, {"error": {"message": "Nemotron embedding unavailable"}}
                 return 200, {"data": [{"index": 0, "embedding": [1, 0]}]}
             assert self.path == "/v1/chat/completions"
             assert "GOLD_" not in json.dumps(body) and "PRIVATE_REASONING" not in json.dumps(body)
@@ -118,7 +124,7 @@ def models():
             assert instruction.startswith(f"{FACTS}\n\n{INSTRUCTIONS[stage]}")
             context = [message["content"] for message in messages if message["role"] == "assistant"]
             observations = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
-            retrieved = [item for item in observations if "forwarded_to" not in item]
+            retrieved = [item for item in observations if "forwarded_to" not in item and "error" not in item]
             assert all(tool in STAGE_TOOLS[stage] for tool in body.get("tools", []))
             if stage == "I":
                 assert body["model"] == "model-I"
@@ -169,10 +175,16 @@ def models():
                     observed.append("R checks relationship")
                     return 200, completion(None, tool="check_relationship", args={"rule_id": "7"})
                 if not retrieved:
+                    if options["invalid_retrieval"] and not any("query must be" in item.get("error", "") for item in observations):
+                        observed.append("R invalid query")
+                        return 200, completion(None, tool="search_legal_rules", args={"query": ""})
                     observed.append("R search")
                     return 200, completion(None, tool="search_legal_rules", args={"query": "tìm Điều 7", "top_k": 1})
                 assert retrieved[0]["results"] == [{"id": "7", "title": "Văn bản từ corpus"}]
                 if len(retrieved) == 1:
+                    if options["invalid_retrieval"] and not any(item.get("error") == "Unknown rule_id" for item in observations):
+                        observed.append("R invalid ID")
+                        return 200, completion(None, tool="get_legal_rule", args={"rule_id": "missing"})
                     observed.append("R get")
                     return 200, completion(None, tool="get_legal_rule", args={"rule_id": "7"})
                 assert retrieved[1]["full_content"] == SOURCE
@@ -187,6 +199,8 @@ def models():
                     observed.append("A replies C")
                     return 200, completion(APPLICATION_REPLY)
                 observed.append("A")
+                if observed.count("A") <= options["empty_a"]:
+                    return 200, completion("  " if observed.count("A") == 2 else None)
                 if options["consult"] and TIMING_RULES not in context:
                     return 200, ask("R", TIMING_QUESTION)
                 assert APPLICATION not in context
@@ -194,8 +208,15 @@ def models():
             assert stage == "C"
             assert APPLICATION in context
             observed.append("C")
-            if options["wrong_role"]:
+            if options["wrong_role"] and not any(item.get("error_type") == "tool_not_allowed" for item in observations):
                 return 200, completion(None, tool="search_legal_rules", args={"query": "tìm Điều 7"})
+            if options["truncate_c"] and observed.count("C") == 1:
+                return 200, {"choices": [{"finish_reason": "length",
+                                          "message": {"content": "DRAFT_NOT_FOR_CONTEXT", "tool_calls": [None]}}],
+                             "usage": {"completion_tokens": 2048}}
+            if options["truncate_c"]:
+                assert "DRAFT_NOT_FOR_CONTEXT" not in json.dumps(messages)
+                assert "ngắn gọn hơn" in messages[-1]["content"]
             if options["consult"] and RELATIONSHIP_RULES not in context:
                 return 200, ask("R", RELATIONSHIP_QUESTION)
             if options["consult"] and APPLICATION_REPLY not in context:
@@ -261,7 +282,7 @@ def test_runs_standard_e2e_with_one_transcript_and_separate_a_c_calls(benchmark,
     config = load_config({**env, **benchmark})
     summary = asyncio.run(run(config, judge_transport=httpx.MockTransport(judge)))
     assert summary["score_complete"] and summary["e2e_score"] == 1.0
-    assert observed == ["I", "C asks suspended I", "I replies C", "C replies I", "I",
+    assert observed == ["preflight", "I", "C asks suspended I", "I replies C", "C replies I", "I",
                         "R asks I", "I clarify", "R search", "embedding", "R get", "R rules",
                         "A", "R checks validity", "R replies A", "A", "C", "R asks I again", "I clarify timing",
                         "R checks relationship", "R replies C", "C", "A replies C", "C"]
@@ -286,16 +307,82 @@ def test_runs_standard_e2e_with_one_transcript_and_separate_a_c_calls(benchmark,
     assert "private-key-R" not in (config.run_dir / "config.json").read_text()
 
 
-def test_role_c_cannot_search_the_corpus_directly(benchmark, models):
+@pytest.mark.parametrize("max_steps", ["6", "64"])
+def test_role_c_repairs_unauthorized_retrieval(benchmark, models, max_steps):
     env, observed, options = models
     options["wrong_role"] = True
+    config = load_config({**env, **benchmark, "MODE": "generate-only", "MAX_STEPS": max_steps})
+    summary = asyncio.run(run(config))
+    assert observed == ["preflight", "I", "R search", "embedding", "R get", "R rules", "A", "C", "C"]
+    assert summary["counts"]["generated"] == 1
+    [trace] = read_traces(config)
+    error = trace["conversation"]["tool_trace"][-1]["observation"]
+    assert error["error_type"] == "tool_not_allowed" and "ask_irac" in error["error"]
+    assert trace["calls"][-1].get("repair_reason") == ("tool_budget_exhausted" if max_steps == "6" else None)
+
+
+def read_traces(config):
+    return [json.loads(path.read_text()) for path in (config.run_dir / "conversations").glob("*/*.json")]
+
+
+@pytest.mark.parametrize("failure_at", ["preflight", "embedding"])
+def test_embedding_failure_reports_retries_and_stops_without_more_r_calls(benchmark, models, failure_at):
+    env, observed, options = models
+    options["embedding_failure"] = failure_at
+    settings = {**env, **benchmark, "MODE": "generate-only", "API_MAX_RETRIES": "2"}
+    config = load_config(settings)
+    if failure_at == "preflight":
+        with pytest.raises(RetrievalPreflightError, match=r"3 API attempt\(s\).*Nemotron embedding unavailable"):
+            asyncio.run(run(config))
+        assert observed == ["preflight"] * 3
+        summary = json.loads((config.run_dir / "summary.json").read_text())
+        assert summary["status"] == "failed" and "Nemotron embedding unavailable" in summary["fatal_error"]
+        assert not read_traces(config)
+    else:
+        summary = asyncio.run(run(config))
+        assert observed == ["preflight", "I", "R search", "embedding", "embedding", "embedding"]
+        [failure] = summary["failures"]
+        assert failure["failure_type"] == "technical" and failure["error_type"] == "retrieval_error"
+        assert "Nemotron embedding unavailable" in failure["error"]
+        [trace] = read_traces(config)
+        observation = trace["conversation"]["tool_trace"][0]["observation"]
+        assert [call["status_code"] for call in observation["attempts"]] == [503, 503, 503]
+    options["embedding_failure"] = None
+    resumed = asyncio.run(run(load_config({**settings, "RESUME": "1"})))
+    assert resumed["status"] == "completed" and resumed["counts"]["generated"] == 1
+
+
+def test_r_can_correct_invalid_retrieval_arguments_and_document_id(benchmark, models):
+    env, observed, options = models
+    options["invalid_retrieval"] = True
+    config = load_config({**env, **benchmark, "MODE": "generate-only"})
+    assert asyncio.run(run(config))["counts"]["generated"] == 1
+    assert observed == ["preflight", "I", "R invalid query", "R search", "embedding", "R invalid ID",
+                        "R get", "R rules", "A", "C"]
+    [trace] = read_traces(config)
+    errors = [row["observation"] for row in trace["conversation"]["tool_trace"] if "error" in row["observation"]]
+    assert [row["error_type"] for row in errors] == ["invalid_tool_arguments"] * 2
+
+
+@pytest.mark.parametrize("empty_attempts", [2, 3])
+def test_stage_repairs_use_same_context_and_are_bounded(benchmark, models, empty_attempts):
+    env, observed, options = models
+    options.update(empty_a=empty_attempts, truncate_c=True)
     config = load_config({**env, **benchmark, "MODE": "generate-only", "MAX_STEPS": "6"})
     summary = asyncio.run(run(config))
-    assert observed == ["I", "R search", "embedding", "R get", "R rules", "A", "C"]
-    assert summary["harness"]["tool_counts"]["search_legal_rules"] == 1
-    assert summary["counts"]["generated"] == 0
-    assert summary["failures"][0]["error_type"] == "incomplete_response"
-    assert "unavailable during step C" in summary["failures"][0]["error"]
+    [trace] = read_traces(config)
+    assert observed.count("I") == 1 and observed.count("R search") == 1 and observed.count("A") == 3
+    repairs = [call for call in trace["calls"] if "repair_reason" in call]
+    a_repairs = [(r["irac_stage"], r["step"], r["repair_reason"]) for r in repairs[:2]]
+    assert a_repairs == [("A", 5, "empty_answer")] * 2
+    if empty_attempts == 3:
+        assert observed.count("C") == 0 and summary["counts"]["generated"] == 0
+        assert summary["failures"][0]["error_type"] == "empty_answer"
+    else:
+        assert observed.count("C") == 2 and summary["counts"]["generated"] == 1
+        assert trace["answer"] == CONCLUSION and trace["calls"][-2]["usage"]["completion_tokens"] == 2048
+        assert repairs[-1]["repair_reason"] == "truncated_response" and repairs[-1]["irac_stage"] == "C"
+        assert summary["harness"]["repair_calls"] == 3
 
 
 def test_generate_only_resume_and_rejudge_use_standard_e2e_artifacts(benchmark, models, tmp_path):
@@ -303,7 +390,7 @@ def test_generate_only_resume_and_rejudge_use_standard_e2e_artifacts(benchmark, 
     settings = {**env, **benchmark, "MODE": "generate-only"}
     options["fail_conclusion"] = True
     config = load_config(settings)
-    attempt = ["I", "R search", "embedding", "R get", "R rules", "A", "C"]
+    attempt = ["preflight", "I", "R search", "embedding", "R get", "R rules", "A", "C"]
     result = asyncio.run(run(config))
     assert result["status"] == "completed_with_errors" and observed == attempt
     options["fail_conclusion"] = False

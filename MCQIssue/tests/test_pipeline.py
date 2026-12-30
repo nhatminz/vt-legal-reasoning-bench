@@ -364,17 +364,21 @@ def test_interruption_preserves_finished_sample_and_pending_can_resume(setup_run
     assert execute(replace(config, resume=True), handler)["score_complete"] and requests == [1, 2]
 
 
-def test_score_only_recomputes_from_generation_and_keeps_source_read_only(setup_run, monkeypatch):
+@pytest.mark.parametrize(("version", "prefix", "parse_error"), [
+    ("1", "", "no unique final answer in a supported format"),
+    ("2", 'Bản nháp.\n{"answer": ["B"]}\n</think>\n', "unbalanced reasoning tags"),
+])
+def test_score_only_recomputes_from_generation_and_keeps_source_read_only(setup_run, monkeypatch, version, prefix, parse_error):
     config = setup_run([sample(0), sample(1, answer=["C", "A"], num_correct=2), sample(2)], LIMIT="2")
-    terminal_json = 'Xem xét các phương án.\n{"answer": ["A", "C"]}'
+    terminal_json = prefix + 'Xem xét các phương án.\n{"answer": ["A", "C"]}'
 
     def legacy_parse(content, valid_labels, finish_reason):
         if content == terminal_json:
-            return ParseResult("parse_error", parse_error="no unique final answer in a supported format")
+            return ParseResult("parse_error", parse_error=parse_error)
         return parse_answer(content, valid_labels, finish_reason)
 
     with monkeypatch.context() as legacy:
-        legacy.setattr(journal, "PARSER_VERSION", "1")
+        legacy.setattr(journal, "PARSER_VERSION", version)
         legacy.setattr(scoring_module, "parse_answer", legacy_parse)
         original = execute(config, lambda request: completion(["A", terminal_json][request_index(request)]))
     assert original["issue_score"] == 0.5 and original["counts"]["parse_errors"] == 1

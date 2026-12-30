@@ -27,6 +27,9 @@ from mcq_issue.scoring import aggregate, evaluate
     ('Phân tích A và C.\nĐáp án:\n```json\n{"answer": ["A", "C"]}\n```', "markdown_json", ("A", "C")),
     ('Đáp án cuối cùng: {\n"answer": ["A", "C"]\n}', "conclusion_marker", ("A", "C")),
     ('<think>\n{"answer": ["B"]}\n</think>\n{"answer": ["A", "C"]}', "json_object", ("A", "C")),
+    ('Bản nháp.\n{"answer": ["B"]}\n</think>\nGiải thích.\n{"answer": ["A", "C"]}', "json_object", ("A", "C")),
+    ('Lập luận.</THINK>\nGiải thích.\n```json\n{\n"answer": ["C", "A"]\n}\n```', "markdown_json", ("A", "C")),
+    ("</think>Answer: A", "conclusion_marker", ("A",)),
     ('Answer: C, A\n{\n"answer": ["A", "C"]\n}', "conclusion_marker", ("A", "C")),
 ])
 def test_supported_formats(content, strategy, answers):
@@ -42,7 +45,11 @@ def test_supported_formats(content, strategy, answers):
     "Answer: A\nAnswer: C", 'Answer: A\n{"answer": ["C"]}',
     '```json\n["C"]\n```\nAnswer: A', 'Answer: A\nAnswer: C or E',
     'A\nC', 'Answer: A\nStill considering whether C is correct.',
-    '<think>Answer: A</think>', '<think>Answer: A', '</think>Answer: A',
+    '<think>Answer: A</think>', '<think>Answer: A', 'Nháp.</think></think>Answer: A',
+    '</analysis>Answer: A', '<analysis>Nháp.</think>Answer: A', 'Answer: A</think>',
+    'Nháp.</think>\nAnswer: B\n{"answer": ["A"]}',
+    'Nháp.</think>\n{"answer":["Z"]}', 'Nháp.</think>\n{"answer":["A"]',
+    'Nháp.</think>\n{"answer":["A"], "answer":["C"]}',
     '```text\nAnswer: A\n```', '```json\n{"answer": ["A"]}',
     'Lập luận\n{"answer": ["A", "C"]}\nVẫn đang xem xét B.',
     'Ví dụ về định dạng: {"answer": ["A", "C"]}',
@@ -73,8 +80,9 @@ def test_duplicate_empty_and_budget_statuses():
     assert truncated.parse_status == "output_budget_failure" and truncated.predicted_answers == ()
 
 
-def test_terminal_json_applies_label_validation_and_finish_status():
-    content = 'Phân tích.\n{"answer": ["c", "A", "a"]}'
+@pytest.mark.parametrize("prefix", ["", "Đây là reasoning.\n</think>\n"])
+def test_terminal_json_applies_label_validation_and_finish_status(prefix):
+    content = prefix + 'Phân tích.\n{"answer": ["c", "A", "a"]}'
     result = parse_answer(content, "ABC", "stop")
     assert result.predicted_answers == ("A", "C") and result.duplicate_labels == ("A",)
     invalid = parse_answer(content, "AB", "stop")

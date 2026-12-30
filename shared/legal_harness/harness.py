@@ -43,6 +43,11 @@ TOOL_SPECS = [
 
 TOOL_NAMES = frozenset(spec['name'] for spec in TOOL_SPECS)
 CONCLUSION_TOOL_NAMES = TOOL_NAMES - {'submit_rules'}
+RETRIEVAL_TOOLS = frozenset({'search_legal_rules', 'get_legal_rule', 'check_validity', 'check_relationship'})
+
+
+class ToolArgumentError(ValueError):
+    """A tool call can be corrected by the model."""
 
 
 class ToolSession:

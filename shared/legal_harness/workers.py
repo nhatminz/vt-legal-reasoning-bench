@@ -12,6 +12,7 @@ from contextlib import ExitStack
 from dataclasses import replace
 from importlib.util import find_spec
 
+from shared.evaluation.api import RequestFailure, redact
 from shared.evaluation.storage import canonical_hash
 
 from .chat import ChatClient, TokenCountError, tokenizer_url
@@ -22,6 +23,32 @@ _worker_database = None
 _worker_client = None
 _worker_task = None
 _worker_options = None
+PREFLIGHT_QUERY = "Bộ luật Dân sự số 91/2015/QH13"
+
+
+class RetrievalPreflightError(ValueError):
+    """The configured embedding endpoint and corpus could not retrieve a document."""
+
+
+def _open_corpus(manager, config, embedding, *, preflight, keys):
+    try:
+        database = manager.database(str(config.corpus_dir), embedding, config.search_threads)
+        if preflight:
+            hits = database.search(PREFLIGHT_QUERY, 1)
+            if not hits:
+                raise ValueError("FAISS returned no document")
+            text = database.get(hits[0]["id"]).get("full_content")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"Corpus document {hits[0]['id']} has no text")
+        return database
+    except Exception as exc:
+        if not preflight:
+            raise
+        cause = f"{exc.kind} after {len(exc.calls)} API attempt(s)" if isinstance(exc, RequestFailure) else type(exc).__name__
+        detail = redact(str(exc), keys)
+        raise RetrievalPreflightError(
+            f"Embedding/FAISS preflight failed at {config.embedding_url} ({cause}): {detail}"
+        ) from exc
 
 
 class RequestPacer:
@@ -106,7 +133,8 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
     manager = stack.enter_context(CorpusManager(ctx=context))
     embedding = {"base_url": config.embedding_url, "model": embedding_model, "api_key": config.embedding_key,
                  "timeout": config.embedding_timeout, "max_retries": run.api_max_retries, "backoff": run.retry_backoff}
-    database = manager.database(str(config.corpus_dir), embedding, config.search_threads)
+    database = _open_corpus(manager, config, embedding, preflight=bool(stage_endpoints),
+                            keys=(config.embedding_key, *redaction_keys))
     endpoints = stage_endpoints or {None: run.generator}
     client_options = {}
     for stage, endpoint in endpoints.items():

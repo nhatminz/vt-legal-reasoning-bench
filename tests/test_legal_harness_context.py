@@ -1,5 +1,6 @@
 import gzip
 import json
+import pickle
 import stat
 
 import pytest
@@ -9,7 +10,7 @@ from rule_recall.agent import run_task as recall
 from shared.evaluation.api import RequestFailure
 from shared.legal_harness.chat import TOOLS, ChatClient, TokenCountError
 from shared.legal_harness.context_management import (
-    ContextBudgetError, ContextController, estimate_tokens, parse_chunk_score, split_overlapping,
+    AuxiliaryModelError, ContextBudgetError, ContextController, estimate_tokens, parse_chunk_score, split_overlapping,
 )
 
 
@@ -165,6 +166,43 @@ def test_compaction_keeps_original_transcript_and_preserves_final_instruction():
     assert json.loads(context.audit[3]["content"]) == observation
     assert context.audit[-1] == suffix and context.audit.count(suffix) == 1
     assert context.compactions[0]["before_tokens"] > context.compactions[0]["after_tokens"]
+
+
+@pytest.mark.parametrize("exhausted", [False, True])
+def test_truncated_compaction_gets_one_repair_with_more_output_space(exhausted):
+    def respond(payload, call):
+        prompt = payload["messages"][0]["content"]
+        if prompt.startswith("Summarize"):
+            if exhausted or "previous attempt" not in prompt:
+                call["finish_reason"] = "length"
+                call["usage"] = {"completion_tokens": payload["max_tokens"]}
+                return chat_message("")
+            return chat_message("Nguồn đã đọc. Còn kết luận.")
+        return chat_message("Kết luận.")
+
+    agent = ScriptedChat(respond)
+    initial = [{"role": "system", "content": "Hướng dẫn"}, {"role": "user", "content": "Tình tiết gốc"}]
+    context = ContextController(agent, initial, TOOLS, context_window=8192, compaction_max_tokens=256)
+    context.append(chat_message("Thông tin trong hồ sơ.\n" * 1000))
+    if exhausted:
+        with pytest.raises(AuxiliaryModelError, match="compaction_repair.*finish_reason=length"):
+            context.agent_call(2, tools=[])
+        assert len(context.requests) == 2 and not context.compactions
+    else:
+        response, _ = context.agent_call(2, tools=[])
+        assert context.compactions and response["content"] == "Kết luận."
+    first, retry = context.requests[:2]
+    assert first["usage"] == {"completion_tokens": 256} and first["finish_reason"] == "length"
+    assert retry["kind"] == "compaction_repair" and retry["repair_reason"] == "truncated_compaction"
+    assert agent.sent[1]["max_tokens"] == 512
+
+
+def test_request_failure_preserves_details_across_pickle_round_trip():
+    failure = RequestFailure("http_error", "HTTP 503 (embedding unavailable)", [{"status_code": 503}],
+                             failure_type="model")
+    restored = pickle.loads(pickle.dumps(failure))
+    assert isinstance(restored, RequestFailure) and str(restored) == str(failure)
+    assert (restored.kind, restored.calls, restored.failure_type) == (failure.kind, failure.calls, failure.failure_type)
 
 
 def test_server_context_rejection_retries_agent_with_compacted_history():

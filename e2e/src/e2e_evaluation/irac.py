@@ -7,10 +7,10 @@ from shared.evaluation.api import redact
 from shared.evaluation.schema import require_text
 from shared.evaluation.storage import strict_json
 from shared.legal_harness.chat import CONCLUSION_TOOLS
+from shared.legal_harness.harness import RETRIEVAL_TOOLS
 
 STAGES = ("I", "R", "A", "C")
 MIN_STEPS = 6  # Four stage responses, one search request, and one document read request.
-RETRIEVAL_TOOLS = {"search_legal_rules", "get_legal_rule", "check_validity", "check_relationship"}
 CONSULT_TOOL = "ask_irac"
 NON_RETRIEVAL_TOOLS = [tool for tool in CONCLUSION_TOOLS if tool["function"]["name"] not in RETRIEVAL_TOOLS]
 WORK_TOOLS = {"I": [], "R": CONCLUSION_TOOLS, "A": NON_RETRIEVAL_TOOLS, "C": NON_RETRIEVAL_TOOLS}
@@ -21,7 +21,8 @@ INSTRUCTIONS = {
     "C": "Chỉ thực hiện bước C theo mục 5. Ở lượt C chính, trả lời cuối cùng theo mục 4.",
 }
 CONSULT_INSTRUCTION = (
-    "Khi cần ý kiến thuộc vai trò khác, dùng ask_irac nếu công cụ còn khả dụng. "
+    "Chỉ bước R được gọi trực tiếp các công cụ tra cứu corpus. I, A và C cần hỏi R qua ask_irac "
+    "khi muốn tra cứu hoặc xác minh căn cứ. Khi cần ý kiến thuộc vai trò khác, dùng ask_irac nếu công cụ còn khả dụng. "
     "Chọn đúng bước cần hỏi và tiếp tục nhiệm vụ của mình sau khi nhận câu trả lời."
 )
 

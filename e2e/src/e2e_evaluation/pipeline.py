@@ -27,7 +27,9 @@ from shared.evaluation.workflow import bounded_map, run_log
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
 from shared.legal_harness.session import CONTEXT_COUNTERS
-from shared.legal_harness.workers import agent_identity, preflight_tokenizer, run_worker, start_agent_workers
+from shared.legal_harness.workers import (
+    RetrievalPreflightError, agent_identity, preflight_tokenizer, run_worker, start_agent_workers,
+)
 
 from .agent import run_task
 from .config import E2EConfig
@@ -260,8 +262,9 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
             return result
         except BaseException as exc:
             status = "interrupted" if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt)) else "failed"
-            summarize(status, fatal_error=None if status == "interrupted" else type(exc).__name__)
-            logger.error("Run ended status=%s event=%s", status, type(exc).__name__)
+            detail = str(exc) if isinstance(exc, RetrievalPreflightError) else type(exc).__name__
+            summarize(status, fatal_error=None if status == "interrupted" else detail)
+            logger.error("Run ended status=%s event=%s", status, detail)
             raise
 
 
@@ -275,6 +278,8 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
     secrets = (config.embedding_key, *(endpoint.api_key for endpoint in config.stage_endpoints.values()))
     with ExitStack() as stack:
         pool = _start_workers(stack, config, identity, skill, worker_count) if worker_count else None
+        if pool is not None and config.stage_endpoints:
+            journal.logger.info("Embedding/FAISS preflight retrieved a corpus document")
         gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="E2E agent",
                                           position=0, unit="case", dynamic_ncols=True, disable=None)) if pool else None
         generated = 0

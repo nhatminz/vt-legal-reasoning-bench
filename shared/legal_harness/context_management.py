@@ -7,7 +7,7 @@ import sys
 from collections import OrderedDict
 from pathlib import Path
 
-from shared.evaluation.api import RequestFailure, redact_json
+from shared.evaluation.api import RequestFailure, TRUNCATED_FINISH_REASONS, redact_json
 from shared.evaluation.context import context_overflow_message
 from shared.evaluation.storage import sha256, strict_json
 
@@ -15,7 +15,7 @@ from .chat import TokenCountError, context_rejection
 from .files import private_gzip_text_output
 
 DEFAULT_AUXILIARY_TOKENS = 2048
-CONTEXT_PROTOCOL = "lebench_context_v2"
+CONTEXT_PROTOCOL = "lebench_context_v3"
 _TOO_LARGE = float("inf")
 
 _COMPACT = (
@@ -226,9 +226,9 @@ class ContextController:
         try:
             assistant, requests = self.agent.complete(messages, tools=tools, max_tokens=budget, on_request=on_request)
         except RequestFailure as exc:
-            self.requests.extend({"step": step, "kind": kind, **call, **stage} for call in exc.calls)
+            self.requests.extend({"step": step, "kind": kind, **call, **metadata, **stage} for call in exc.calls)
             raise
-        self.requests.extend({"step": step, "kind": kind, **call, **stage} for call in requests)
+        self.requests.extend({"step": step, "kind": kind, **call, **metadata, **stage} for call in requests)
         return assistant, requests[-1]
 
     def _auxiliary(self, kind, step, messages, budget, **metadata):
@@ -239,8 +239,21 @@ class ContextController:
             raise error(f"{kind}: {exc}") from exc
         if overflow := context_overflow_message(call["usage"], self.window):
             raise ContextBudgetError(f"{kind}: {overflow}")
-        if call["finish_reason"] not in {None, "stop"} or response.get("tool_calls"):
-            raise AuxiliaryModelError(f"{kind}: incomplete response or unexpected tool call")
+        finish = call["finish_reason"]
+        if finish in TRUNCATED_FINISH_REASONS and kind == "compaction":
+            prompt = messages[0]["content"] + (
+                " The previous attempt ran out of output tokens. Return only a brief working memory and "
+                "prioritize the issues, verified citations, and unresolved decisions."
+            )
+            retry = _instruction_messages(prompt, messages[1]["content"])
+            reserve = self._input_limit(0)
+            retry_budget = 2 * budget if reserve is None else min(2 * budget, reserve - self._size(retry))
+            if retry_budget <= 0:
+                raise ContextBudgetError("No context space for compaction repair after a truncated response")
+            return self._auxiliary("compaction_repair", step, retry, retry_budget,
+                                   repair_reason="truncated_compaction", **metadata)
+        if finish not in {None, "stop"} or response.get("tool_calls"):
+            raise AuxiliaryModelError(f"{kind}: incomplete response or unexpected tool call (finish_reason={finish})")
         return response
 
     def append(self, message: dict) -> None:
@@ -250,7 +263,7 @@ class ContextController:
     def append_tool_result(self, call_id: str, observation: dict):
         self.append(_tool_message(call_id, observation))
 
-    def agent_call(self, step, *, tools, suffix=()):
+    def agent_call(self, step, *, tools, suffix=(), repair_reason=None):
         self.audit.extend(suffix)
         suffix = list(suffix)
         if self.limit is None:
@@ -270,8 +283,11 @@ class ContextController:
                 if self._size(self.active + suffix, tools) > self.limit:
                     raise ContextBudgetError("Active agent prompt exceeds the context budget after compaction")
             try:
-                result = self._call("agent" if not attempt else "agent_retry", step, self.active + suffix,
-                                    tools, self.agent.max_tokens)
+                kind = "agent_repair" if repair_reason else "agent"
+                if attempt:
+                    kind += "_retry"
+                metadata = {"repair_reason": repair_reason} if repair_reason else {}
+                result = self._call(kind, step, self.active + suffix, tools, self.agent.max_tokens, **metadata)
             except RequestFailure as exc:
                 if self.limit is None or not context_rejection(exc) or attempt:
                     raise
