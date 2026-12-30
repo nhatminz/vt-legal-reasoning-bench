@@ -12,6 +12,8 @@ from shared.legal_harness.chat import TOOLS, ChatClient, TokenCountError
 from shared.legal_harness.context_management import (
     AuxiliaryModelError, ContextBudgetError, ContextController, estimate_tokens, parse_chunk_score, split_overlapping,
 )
+from shared.legal_harness.harness import ToolSession
+from shared.legal_harness.session import conversation_log, dispatch_calls
 
 
 class ScriptedChat(ChatClient):
@@ -166,6 +168,33 @@ def test_compaction_keeps_original_transcript_and_preserves_final_instruction():
     assert json.loads(context.audit[3]["content"]) == observation
     assert context.audit[-1] == suffix and context.audit.count(suffix) == 1
     assert context.compactions[0]["before_tokens"] > context.compactions[0]["after_tokens"]
+
+
+def test_r_document_chunk_keeps_source_in_audit_and_private_working_context(tmp_path):
+    r_agent = ScriptedChat(lambda *_: chat_message('{"score": 8, "reason": "Có liên quan"}'))
+    a_agent = ScriptedChat(lambda *_: pytest.fail("A must not score the document"))
+    context = ContextController(r_agent, [{"role": "system", "content": "Hướng dẫn"},
+                                {"role": "user", "content": "Vụ việc"}], TOOLS,
+                                context_window=8192, score_max_tokens=256)
+    context.enter_irac_stage("R", r_agent, "Tìm căn cứ.", context_id="R", handoffs={"I": "Vấn đề"})
+    call = tool_call("get_legal_rule", {"rule_id": "law"})
+    context.append(chat_message("", call))
+    trace = []
+    session = ToolSession(Corpus(), tmp_path, "fixture")
+    dispatch_calls(session, [call], 2, (), trace, context, allowed_tools={"get_legal_rule"})
+    [record] = trace
+    assert record["observation"]["partial_document"] and record["source_observation"]["full_content"] == Corpus.text
+    r_tool_message = context.active[-1]
+
+    context.enter_irac_stage("A", a_agent, "Áp dụng.", context_id=2, handoffs={"R": "Bản bàn giao"})
+    assert len(context.active) == 2 and "Bản bàn giao" in context.active[1]["content"]
+    assert not context.selected_chunk_pending
+    context.enter_irac_stage("R", r_agent, "Xác minh thêm.", context_id="R", handoffs={"I": "Vấn đề"})
+    assert context.active[-1] == r_tool_message and context.selected_chunk_pending
+    audit = conversation_log(context, trace)
+    indices = audit["private_stage_message_indices"]["R"]
+    assert audit["messages"][indices[-1]] == r_tool_message
+    assert audit["tool_trace"][0]["source_observation"]["full_content"] == Corpus.text
 
 
 @pytest.mark.parametrize("exhausted", [False, True])

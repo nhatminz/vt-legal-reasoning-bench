@@ -17,7 +17,7 @@ from shared.legal_harness.context_management import (
 from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession
 from shared.legal_harness.session import context_error_status, conversation_log, dispatch_calls, session_metrics
 
-from .irac import CONSULT_TOOL, IRACRouting, STAGE_TOOLS
+from .irac import CONSULT_TOOL, IRACRouting, R_HANDOFF_MAX_CHARS, STAGE_TOOLS
 
 FINALIZATION_INSTRUCTION = (
     "Ngân sách sử dụng công cụ đã kết thúc. Không tiếp tục gọi công cụ hoặc tìm kiếm thêm thông tin. "
@@ -34,10 +34,12 @@ _REPAIRS = {
                               "bằng câu trả lời ngắn gọn hơn, giữ các thông tin quyết định."),
     "tool_budget_exhausted": (1, "Ngân sách công cụ đã hết. Hoàn thành riêng bước hiện tại bằng văn bản không rỗng "
                                  "dựa trên thông tin đã có."),
+    "rule_handoff": (1, f"Rút gọn kết quả trong {R_HANDOFF_MAX_CHARS} ký tự. Chỉ giữ căn cứ hoặc nội dung "
+                       "được hỏi. Bỏ toàn văn văn bản và lịch sử tra cứu."),
 }
 
 
-def _routed_turn(context, session, trace, step, keys, tools, suffix):
+def _routed_turn(context, routing, session, trace, step, keys, tools, suffix):
     """Repair a turn on the active model without advancing the IRAC route."""
     attempts = Counter()
     reason = None
@@ -48,12 +50,18 @@ def _routed_turn(context, session, trace, step, keys, tools, suffix):
         if context_overflow_message(request["usage"], context.window):
             return assistant, request
         calls = assistant.get("tool_calls", [])
+        text = assistant["content"].strip()
         if finish in TRUNCATED_FINISH_REASONS:
             reason = "truncated_response"
         elif calls and not tools:
             reason = "tool_budget_exhausted"
-        elif finish in {None, "stop"} and not calls and not assistant["content"].strip():
-            reason = "empty_answer"
+        elif finish in {None, "stop"} and not calls:
+            if not text:
+                reason = "empty_answer"
+            elif routing.output_error(text, trace):
+                reason = "rule_handoff"
+            else:
+                return assistant, request
         else:
             return assistant, request
         if attempts[reason] >= _REPAIRS[reason][0]:
@@ -63,7 +71,7 @@ def _routed_turn(context, session, trace, step, keys, tools, suffix):
             context.append(assistant)
             dispatch_calls(session, calls, step, keys, trace, context, allowed_tools=())
         else:
-            context.audit.append(assistant)
+            context.record_audit(assistant)
 
 
 def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, max_steps: int,
@@ -106,7 +114,7 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
             active_tools, suffix = CONCLUSION_TOOLS, ()
         try:
             if routing:
-                assistant, request = _routed_turn(context, session, trace, step, keys, active_tools, suffix)
+                assistant, request = _routed_turn(context, routing, session, trace, step, keys, active_tools, suffix)
             else:
                 assistant, request = context.agent_call(step, tools=active_tools, suffix=suffix)
         except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
@@ -132,9 +140,13 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
         if not tool_calls:
             text = assistant["content"].strip()
             if text:
-                if routing and not routing.finish(context):
+                if routing and (detail := routing.output_error(text, trace)):
+                    status, error = "invalid_rule_handoff", f"{detail} after repair"
+                    break
+                text = redact(text, keys)
+                if routing and not routing.finish(context, text):
                     continue
-                status, error, answer = "answered", None, redact(text, keys)
+                status, error, answer = "answered", None, text
             else:
                 status, error = "empty_answer", "Agent returned no final message.content"
                 if routing:
@@ -165,6 +177,7 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
     conversation = conversation_log(context, trace)
     if routing:
         conversation["irac_consultations"] = routing.consultations
+        conversation["irac_handoffs"] = routing.handoffs
     return redact_json({
         "status": status, "failure_type": None if error is None else failure_type, "error": error,
         "answer": answer, "calls": context.requests, "metrics": session_metrics(trace, context, steps, started),

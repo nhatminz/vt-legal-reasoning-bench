@@ -50,15 +50,19 @@ def dispatch_calls(session, calls, step, keys, trace, context, *, allowed_tools=
                              {**observation, "failure_type": "technical", "attempts": attempts}, started)
                 _skip_calls(calls[index + 1:], context, "Skipped after a retrieval infrastructure failure")
                 raise RequestFailure("retrieval_error", detail, attempts) from exc
+        source = None
         if action == "get_legal_rule":
+            if context.irac_stage == "R" and "full_content" in observation:
+                source = observation
             try:
                 observation = context.score_large_document(observation, step=step, call_id=call["id"])
             except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
                 failure = {"error": redact(str(exc), keys), "error_type": context_error_status(exc)}
-                _record_tool(trace, context, step, call, failure, started)
+                _record_tool(trace, context, step, call, failure, started, source=source)
                 _skip_calls(calls[index + 1:], context, "Skipped after context handling failed")
                 raise
-        _record_tool(trace, context, step, call, observation, started)
+        _record_tool(trace, context, step, call, observation, started,
+                     source=source if source is not observation else None)
 
 
 def _tool_arguments(session, function):
@@ -78,9 +82,14 @@ def _skip_calls(calls, context, reason):
         context.append_tool_result(call["id"], {"error": reason})
 
 
-def _record_tool(trace, context, step, call, observation, started):
-    trace.append({"step": step, "call_id": call["id"], "action": call["function"]["name"], "tool_called": True,
-                  "observation": observation, "latency_seconds": time.monotonic() - started})
+def _record_tool(trace, context, step, call, observation, started, *, source=None):
+    record = {"step": step, "call_id": call["id"], "action": call["function"]["name"], "tool_called": True,
+              "observation": observation, "latency_seconds": time.monotonic() - started}
+    if context.irac_stage is not None:
+        record["irac_stage"] = context.irac_stage
+    if source is not None:
+        record["source_observation"] = source
+    trace.append(record)
     context.append_tool_result(call["id"], observation)
 
 
@@ -108,5 +117,8 @@ def conversation_log(context, trace) -> dict:
     messages = context.audit
     if not context.save_reasoning:
         messages = [{key: value for key, value in message.items() if key != "reasoning_content"} for message in messages]
-    return {"messages": messages, "tools": context.tools, "tool_trace": trace,
-            "compactions": context.compactions, "document_scoring": context.document_scoring}
+    result = {"messages": messages, "tools": context.tools, "tool_trace": trace,
+              "compactions": context.compactions, "document_scoring": context.document_scoring}
+    if context.private_stage_messages:
+        result["private_stage_message_indices"] = context.private_stage_messages
+    return result

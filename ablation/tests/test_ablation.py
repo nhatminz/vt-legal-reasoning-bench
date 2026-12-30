@@ -20,7 +20,7 @@ from shared.legal_harness.context_management import ContextController
 from shared.legal_harness.workers import PREFLIGHT_QUERY, RetrievalPreflightError
 
 FACTS = "Tình tiết riêng của vụ việc."
-SOURCE = "Điều 7. Quy phạm từ corpus"
+SOURCE = "Điều 7. Quy phạm từ corpus\n" + "Nội dung toàn văn chỉ ở R.\n" * 20
 ISSUE = "Vấn đề từ I"
 PRELIM_QUESTION = "Kết luận có thể phụ thuộc vào yêu cầu nào?"
 PRELIM_ISSUE = "I có thể làm rõ yêu cầu tranh chấp nào không?"
@@ -34,7 +34,8 @@ RELATIONSHIP_QUESTION = "Văn bản có liên hệ nào làm thay đổi kết l
 RELATIONSHIP_ISSUE = "Vấn đề về mốc thời gian phát sinh yêu cầu là gì?"
 RELATIONSHIP_CLARIFIED = "I xác định mốc thời gian của yêu cầu."
 RELATIONSHIP_RULES = "R xác nhận quan hệ văn bản từ corpus."
-RULES = "Áp dụng Điều 7 của Văn bản từ corpus"
+RULES = ("Văn bản từ corpus số 07, Document ID 7, Điều 7. "
+         "Tóm tắt điều kiện áp dụng. Hiệu lực từ 2020. Chưa thấy ngoại lệ.")
 APPLICATION = "Áp dụng luật từ A"
 APPLICATION_QUESTION = "Bước đối chiếu điều kiện đã đáp ứng như thế nào?"
 APPLICATION_REPLY = "A giải thích lại kết quả đối chiếu."
@@ -51,6 +52,17 @@ def completion(content, *, tool=None, args=None):
 
 def ask(target, question):
     return completion(None, tool=CONSULT_TOOL, args={"target_stage": target, "question": question})
+
+
+def assert_tool_pairs(messages):
+    pending = set()
+    for message in messages:
+        if message["role"] == "tool":
+            pending.remove(message["tool_call_id"])
+        else:
+            assert not pending
+            pending = {call["id"] for call in message.get("tool_calls", [])}
+    assert not pending
 
 
 @pytest.fixture
@@ -86,7 +98,7 @@ def benchmark(tmp_path):
 def models():
     observed, errors = [], []
     options = {"consult": False, "fail_conclusion": False, "wrong_role": False, "empty_a": 0,
-               "truncate_c": False, "embedding_failure": None, "invalid_retrieval": False}
+               "truncate_c": False, "embedding_failure": None, "invalid_retrieval": False, "copy_rules": False}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -120,45 +132,59 @@ def models():
             role_prompt = messages[0]["content"]
             assert role_prompt.startswith(strategy_prompt("irac") + "\n\n")
             stage = next(stage for stage in STAGES if f"chỉ thực hiện bước {stage} theo mục 5" in role_prompt)
-            instruction = messages[1]["content"]
+            instruction, _, packet = messages[1]["content"].partition("\n\nKết quả bàn giao IRAC (dữ liệu JSON):\n")
+            handoffs = json.loads(packet) if packet else {}
             assert instruction.startswith(f"{FACTS}\n\n{INSTRUCTIONS[stage]}")
+            assert_tool_pairs(messages)
             context = [message["content"] for message in messages if message["role"] == "assistant"]
+            replies = [json.loads(message["content"].splitlines()[1])["answer"] for message in messages[2:]
+                       if message["role"] == "user" and message["content"].startswith("Kết quả hỏi lại (dữ liệu JSON):")]
             observations = [json.loads(message["content"]) for message in messages if message["role"] == "tool"]
             retrieved = [item for item in observations if "forwarded_to" not in item and "error" not in item]
             assert all(tool in STAGE_TOOLS[stage] for tool in body.get("tools", []))
+            if stage != "R":
+                assert not retrieved
+                assert all("Nội dung toàn văn chỉ ở R" not in message.get("content", "") for message in messages)
+                assert all(call["function"]["name"] not in {"get_legal_rule", "check_validity", "check_relationship"}
+                           for message in messages for call in message.get("tool_calls", []))
+                assert all("tìm Điều 7" not in call["function"]["arguments"]
+                           for message in messages for call in message.get("tool_calls", []))
             if stage == "I":
                 assert body["model"] == "model-I"
+                assert handoffs == {}
                 assert body["max_tokens"] == 512
                 assert body["reasoning_effort"] == "low"
                 if PRELIM_ISSUE in instruction:
                     observed.append("I replies C")
                     return 200, completion(PRELIM_ISSUE_REPLY)
                 if ISSUE_QUESTION in instruction:
-                    assert observations[-1] == {"forwarded_to": "I"}
+                    assert not observations
                     observed.append("I clarify")
                     return 200, completion(ISSUE_CLARIFIED)
                 if RELATIONSHIP_ISSUE in instruction:
                     observed.append("I clarify timing")
                     return 200, completion(RELATIONSHIP_CLARIFIED)
                 observed.append("I")
-                if options["consult"] and PRELIM_REPLY not in context:
+                if options["consult"] and PRELIM_REPLY not in replies:
                     return 200, ask("C", PRELIM_QUESTION)
                 return 200, completion(ISSUE)
             if stage == "C" and PRELIM_QUESTION in instruction:
                 assert body["model"] == "model-AC"
-                if PRELIM_ISSUE_REPLY not in context:
+                assert handoffs == {}
+                if PRELIM_ISSUE_REPLY not in replies:
                     observed.append("C asks suspended I")
                     return 200, ask("I", PRELIM_ISSUE)
                 observed.append("C replies I")
                 return 200, completion(PRELIM_REPLY)
-            assert ISSUE in context
             if stage == "R":
                 assert body["model"] == "model-R"
+                assert handoffs == {"I": ISSUE}
                 assert self.headers["Authorization"] == "Bearer private-key-R"
-                if options["consult"] and ISSUE_CLARIFIED not in context:
+                if options["consult"] and ISSUE_CLARIFIED not in replies:
                     observed.append("R asks I")
                     return 200, ask("I", ISSUE_QUESTION)
                 if TIMING_QUESTION in instruction:
+                    assert retrieved[1]["full_content"] == SOURCE
                     if any(item.get("status") == "valid" for item in retrieved):
                         observed.append("R replies A")
                         return 200, completion(TIMING_RULES)
@@ -166,7 +192,9 @@ def models():
                     return 200, completion(None, tool="check_validity",
                                            args={"rule_id": "7", "start": "2024-01-01", "end": "2024-01-01"})
                 if RELATIONSHIP_QUESTION in instruction:
-                    if RELATIONSHIP_CLARIFIED not in context:
+                    assert retrieved[1]["full_content"] == SOURCE
+                    assert any(item.get("status") == "valid" for item in retrieved)
+                    if RELATIONSHIP_CLARIFIED not in replies:
                         observed.append("R asks I again")
                         return 200, ask("I", RELATIONSHIP_ISSUE)
                     if any("relationships" in item for item in retrieved):
@@ -189,27 +217,33 @@ def models():
                     return 200, completion(None, tool="get_legal_rule", args={"rule_id": "7"})
                 assert retrieved[1]["full_content"] == SOURCE
                 observed.append("R rules")
+                if options["copy_rules"] and observed.count("R rules") == 1:
+                    return 200, completion(SOURCE)
+                if options["copy_rules"]:
+                    assert "Rút gọn kết quả" in messages[-1]["content"] and SOURCE not in context
                 return 200, completion(RULES)
 
             assert body["model"] == "model-AC"
-            assert RULES in context and retrieved[1]["full_content"] == SOURCE
+            assert handoffs.get("I") == ISSUE and handoffs.get("R") == RULES
             if stage == "A":
+                assert handoffs == {"I": ISSUE, "R": RULES}
                 if APPLICATION_QUESTION in instruction:
-                    assert APPLICATION in context
+                    assert not context and not replies
                     observed.append("A replies C")
                     return 200, completion(APPLICATION_REPLY)
                 observed.append("A")
                 if observed.count("A") <= options["empty_a"]:
                     return 200, completion("  " if observed.count("A") == 2 else None)
-                if options["consult"] and TIMING_RULES not in context:
+                if options["consult"] and TIMING_RULES not in replies:
                     return 200, ask("R", TIMING_QUESTION)
                 assert APPLICATION not in context
                 return 200, completion(APPLICATION)
             assert stage == "C"
-            assert APPLICATION in context
+            assert handoffs == {"I": ISSUE, "R": RULES, "A": APPLICATION}
+            assert TIMING_RULES not in replies and PRELIM_REPLY not in context
             observed.append("C")
             if options["wrong_role"] and not any(item.get("error_type") == "tool_not_allowed" for item in observations):
-                return 200, completion(None, tool="search_legal_rules", args={"query": "tìm Điều 7"})
+                return 200, completion(None, tool="search_legal_rules", args={"query": "C không tra trực tiếp"})
             if options["truncate_c"] and observed.count("C") == 1:
                 return 200, {"choices": [{"finish_reason": "length",
                                           "message": {"content": "DRAFT_NOT_FOR_CONTEXT", "tool_calls": [None]}}],
@@ -217,9 +251,9 @@ def models():
             if options["truncate_c"]:
                 assert "DRAFT_NOT_FOR_CONTEXT" not in json.dumps(messages)
                 assert "ngắn gọn hơn" in messages[-1]["content"]
-            if options["consult"] and RELATIONSHIP_RULES not in context:
+            if options["consult"] and RELATIONSHIP_RULES not in replies:
                 return 200, ask("R", RELATIONSHIP_QUESTION)
-            if options["consult"] and APPLICATION_REPLY not in context:
+            if options["consult"] and APPLICATION_REPLY not in replies:
                 return 200, ask("A", APPLICATION_QUESTION)
             return (503, {}) if options["fail_conclusion"] else (200, completion(CONCLUSION))
 
@@ -259,11 +293,12 @@ def test_consultation_targets_preserve_roles_and_return_to_caller(source, target
     context = ContextController(agents["I"], messages, STAGE_TOOLS["R"], context_window=16384)
     routing.enter(context, initial=True)
     for _ in range(STAGES.index(source)):
-        assert not routing.finish(context)
+        assert not routing.finish(context, f"Hoàn thành {routing.stage}.")
     consult_tool = next(tool for tool in routing.tools(12) if tool["function"]["name"] == CONSULT_TOOL)
     allowed = consult_tool["function"]["parameters"]["properties"]["target_stage"]["enum"]
     assert set(allowed) == set(STAGES) - {source}
     call = ask(target, "Câu hỏi thử.")["choices"][0]["message"]["tool_calls"][0]
+    context.append({"role": "assistant", "content": "", "tool_calls": [call]})
     routing.consult(context, [call], step=1)
     if source == target:
         assert not routing.consultations and routing.stage == source
@@ -272,11 +307,48 @@ def test_consultation_targets_preserve_roles_and_return_to_caller(source, target
     assert routing.stage == target and context.agent is agents[target]
     assert INSTRUCTIONS[target] in context.active[1]["content"]
     assert "Câu hỏi thử." in context.active[1]["content"]
-    assert not routing.finish(context)
+    assert all(message["role"] != "tool" for message in context.active)
+    assert not routing.finish(context, "Phản hồi trực tiếp.")
     assert routing.stage == source and context.agent is agents[source]
+    assert_tool_pairs(context.active)
+    assert "Phản hồi trực tiếp." in context.active[-1]["content"]
 
 
-def test_runs_standard_e2e_with_one_transcript_and_separate_a_c_calls(benchmark, models):
+def test_nested_consultation_reenters_r_with_complete_private_tool_pairs():
+    agents = {stage: SimpleNamespace(context_window=16384, redaction_keys=()) for stage in STAGES}
+    routing = IRACRouting(agents)
+    messages = [{"role": "system", "content": strategy_prompt("irac")}, {"role": "user", "content": FACTS}]
+    context = ContextController(agents["I"], messages, STAGE_TOOLS["R"], context_window=16384)
+    routing.enter(context, initial=True)
+    routing.finish(context, ISSUE)
+
+    get = completion(None, tool="get_legal_rule", args={"rule_id": "7"})["choices"][0]["message"]
+    context.append({"role": "assistant", **get})
+    context.append_tool_result("call-get_legal_rule", {"rule_id": "7", "full_content": SOURCE})
+
+    def consult(target, question, step):
+        call = ask(target, question)["choices"][0]["message"]["tool_calls"][0]
+        context.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        routing.consult(context, [call], step=step)
+        assert_tool_pairs(context.active)
+
+    consult("A", "Kiểm tra điều kiện áp dụng.", 3)
+    assert all("Nội dung toàn văn chỉ ở R" not in message["content"] for message in context.active)
+    consult("R", "Xác nhận điều khoản áp dụng.", 4)
+    assert any(json.loads(message["content"]).get("full_content") == SOURCE
+               for message in context.active if message["role"] == "tool")
+
+    for answer, caller in [(TIMING_RULES, "A"), (APPLICATION_REPLY, "R")]:
+        context.append({"role": "assistant", "content": answer})
+        assert not routing.finish(context, answer)
+        assert routing.stage == caller and answer in context.active[-1]["content"]
+        assert_tool_pairs(context.active)
+    assert not routing.finish(context, RULES)
+    assert routing.stage == "A" and len(context.active) == 2
+    assert RULES in context.active[1]["content"] and APPLICATION_REPLY not in context.active[1]["content"]
+
+
+def test_stage_context_isolation_and_nested_consultations_with_shared_a_c_endpoint(benchmark, models):
     env, observed, options = models
     options["consult"] = True
     config = load_config({**env, **benchmark})
@@ -303,6 +375,23 @@ def test_runs_standard_e2e_with_one_transcript_and_separate_a_c_calls(benchmark,
         ("A", "R", TIMING_QUESTION), ("C", "R", RELATIONSHIP_QUESTION), ("R", "I", RELATIONSHIP_ISSUE),
         ("C", "A", APPLICATION_QUESTION),
     ]
+    conversation = trace["conversation"]
+    assert conversation["irac_handoffs"] == {"I": ISSUE, "R": RULES, "A": APPLICATION}
+    assert RELATIONSHIP_RULES in [event["answer"] for event in questions]
+    private = conversation["private_stage_message_indices"]
+    messages = conversation["messages"]
+    assert any(SOURCE == json.loads(messages[i]["content"]).get("full_content")
+               for i in private["R"] if messages[i]["role"] == "tool")
+    assert any(messages[i].get("reasoning_content") == "PRIVATE_REASONING" for i in private["R"])
+    assert all("Nội dung toàn văn chỉ ở R" not in messages[i]["content"]
+               for stage in ("I", "A", "C") for i in private[stage])
+    assert_tool_pairs(messages)
+    with gzip.open(config.run_dir / rows[0]["metadata"]["trajectory"], "rt", encoding="utf-8") as stream:
+        requests = [json.loads(line) for line in stream]
+    assert any("Nội dung toàn văn chỉ ở R" in json.dumps(row["wire_messages"], ensure_ascii=False)
+               for row in requests if row["irac_stage"] == "R")
+    assert all("Nội dung toàn văn chỉ ở R" not in json.dumps(row["wire_messages"], ensure_ascii=False)
+               for row in requests if row["irac_stage"] in {"A", "C"})
     assert rows[0]["raw_response"] == CONCLUSION
     assert "private-key-R" not in (config.run_dir / "config.json").read_text()
 
@@ -323,6 +412,17 @@ def test_role_c_repairs_unauthorized_retrieval(benchmark, models, max_steps):
 
 def read_traces(config):
     return [json.loads(path.read_text()) for path in (config.run_dir / "conversations").glob("*/*.json")]
+
+
+def test_r_repairs_full_document_handoff_on_same_model(benchmark, models):
+    env, observed, options = models
+    options["copy_rules"] = True
+    config = load_config({**env, **benchmark, "MODE": "generate-only"})
+    assert asyncio.run(run(config))["counts"]["generated"] == 1
+    assert observed.count("R rules") == 2 and observed.count("R get") == 1
+    [trace] = read_traces(config)
+    repair = next(call for call in trace["calls"] if call.get("repair_reason") == "rule_handoff")
+    assert repair["irac_stage"] == "R" and trace["conversation"]["irac_handoffs"]["R"] == RULES
 
 
 @pytest.mark.parametrize("failure_at", ["preflight", "embedding"])

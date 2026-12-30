@@ -1,4 +1,4 @@
-"""Route IRAC turns within one E2E agent conversation."""
+"""Route IRAC turns and their explicit handoffs."""
 
 import json
 from dataclasses import dataclass
@@ -12,6 +12,7 @@ from shared.legal_harness.harness import RETRIEVAL_TOOLS
 STAGES = ("I", "R", "A", "C")
 MIN_STEPS = 6  # Four stage responses, one search request, and one document read request.
 CONSULT_TOOL = "ask_irac"
+R_HANDOFF_MAX_CHARS = 6000
 NON_RETRIEVAL_TOOLS = [tool for tool in CONCLUSION_TOOLS if tool["function"]["name"] not in RETRIEVAL_TOOLS]
 WORK_TOOLS = {"I": [], "R": CONCLUSION_TOOLS, "A": NON_RETRIEVAL_TOOLS, "C": NON_RETRIEVAL_TOOLS}
 INSTRUCTIONS = {
@@ -24,6 +25,13 @@ CONSULT_INSTRUCTION = (
     "Chỉ bước R được gọi trực tiếp các công cụ tra cứu corpus. I, A và C cần hỏi R qua ask_irac "
     "khi muốn tra cứu hoặc xác minh căn cứ. Khi cần ý kiến thuộc vai trò khác, dùng ask_irac nếu công cụ còn khả dụng. "
     "Chọn đúng bước cần hỏi và tiếp tục nhiệm vụ của mình sau khi nhận câu trả lời."
+)
+RULE_HANDOFF_INSTRUCTION = (
+    "Bàn giao ngắn gọn các căn cứ thực sự cần cho A và C. Với mỗi văn bản, ghi tên, số hiệu, "
+    "Document ID trong corpus, Điều/Khoản/Điểm liên quan và tóm tắt quy định bằng lời của bạn. "
+    "Nêu thông tin hiệu lực, ngoại lệ quan trọng và phần chưa xác minh nếu có. "
+    "Chỉ trả bản bàn giao, không chép toàn văn, nhật ký tra cứu, tool calls, tool responses hoặc reasoning. "
+    f"Giữ bản bàn giao trong {R_HANDOFF_MAX_CHARS} ký tự."
 )
 
 
@@ -53,32 +61,58 @@ STAGE_TOOLS = {stage: [*WORK_TOOLS[stage], _consult_tool(stage)] for stage in ST
 @dataclass(frozen=True)
 class Turn:
     stage: str
-    question: str | None = None
+    number: int
+    consultation: dict | None = None
+
+    @property
+    def context_id(self) -> int | str:
+        # Consultations in R reuse its retrieval history. Each other turn can be suspended independently.
+        return "R" if self.stage == "R" else self.number
 
 
 class IRACRouting:
     def __init__(self, agents):
         self.agents = agents
-        self.turns = [Turn("I")]
+        self.turns = [Turn("I", 0)]
+        self._next_turn = 1
         self.consultations = []
+        self.handoffs: dict[str, str] = {}
+
+    def _new_turn(self, stage, consultation=None) -> Turn:
+        turn = Turn(stage, self._next_turn, consultation)
+        self._next_turn += 1
+        return turn
 
     @property
     def stage(self) -> str:
         return self.turns[-1].stage
 
-    def enter(self, context, *, initial=False, returning_from=None) -> None:
+    def enter(self, context, *, initial=False, reply=None) -> None:
         turn = self.turns[-1]
         instruction = f"{INSTRUCTIONS[turn.stage]} {CONSULT_INSTRUCTION}"
-        if turn.question is not None:
-            caller = self.turns[-2].stage
-            question = json.dumps(turn.question, ensure_ascii=False)
+        if turn.consultation is not None:
+            caller = turn.consultation["from_stage"]
+            question = json.dumps(turn.consultation["question"], ensure_ascii=False)
             instruction += (f" Bước {caller} gửi câu hỏi sau. Chỉ trả lời phần được hỏi thuộc bước {turn.stage}, "
                             f"sau đó trả lượt về {caller}.\n{question}")
-        if returning_from is not None:
-            instruction += f" Bước {returning_from} đã phản hồi. Tiếp tục bước {turn.stage} với thông tin vừa nhận."
-        context.enter_irac_stage(turn.stage, self.agents[turn.stage], instruction)
+            if turn.stage == "R":
+                instruction += ("\nChỉ trả lời trực tiếp câu hỏi. Trích đúng phần điều luật được hỏi nếu cần; "
+                                "lược bỏ toàn văn và lịch sử tra cứu.")
+        elif turn.stage == "R":
+            instruction += f" {RULE_HANDOFF_INSTRUCTION}"
+        upstream = STAGES[:STAGES.index(turn.stage)]
+        handoffs = {stage: self.handoffs[stage] for stage in upstream if stage in self.handoffs}
+        context.enter_irac_stage(turn.stage, self.agents[turn.stage], instruction,
+                                 context_id=turn.context_id, handoffs=handoffs)
         if not initial:
-            context.append({"role": "user", "content": instruction})
+            note = {"role": "user", "content": instruction}
+            if reply is not None:
+                answer = json.dumps({"from_stage": reply["to_stage"], "answer": reply["answer"]}, ensure_ascii=False)
+                note["content"] = f"Kết quả hỏi lại (dữ liệu JSON):\n{answer}\nTiếp tục đúng bước {turn.stage}."
+            if reply is not None or len(context.active) > 2:
+                context.append(note)
+            else:
+                context.record_audit(note)
 
     def tools(self, steps_left: int) -> list[dict]:
         # Reserve one turn to finish each suspended and remaining primary stage.
@@ -92,12 +126,32 @@ class IRACRouting:
         # A consultation needs a reply, a resumed turn, and room to search and read in R.
         return STAGE_TOOLS[self.stage] if available >= 4 else WORK_TOOLS[self.stage]
 
-    def finish(self, context) -> bool:
+    def output_error(self, text: str, trace: list[dict]) -> str | None:
+        if self.stage != "R":
+            return None
+        if len(text) > R_HANDOFF_MAX_CHARS:
+            return f"R response exceeds {R_HANDOFF_MAX_CHARS} characters"
+        if self.turns[-1].consultation is None:
+            handoff = " ".join(text.split())
+            for row in trace:
+                source = row.get("source_observation", row["observation"])
+                if row["action"] != "get_legal_rule" or source.get("partial_document"):
+                    continue
+                content = source.get("full_content")
+                if isinstance(content, str):
+                    document = " ".join(content.split())
+                    if document and (document == handoff or len(document) >= 200 and document in handoff):
+                        return "R handoff copies a complete corpus document"
+        return None
+
+    def finish(self, context, text: str) -> bool:
         if len(self.turns) > 1:
-            prior = self.turns.pop()
-            self.enter(context, returning_from=prior.stage)
+            reply = self.turns.pop().consultation
+            reply["answer"] = text
+            self.enter(context, reply=reply)
         elif self.stage != "C":
-            self.turns[0] = Turn(STAGES[STAGES.index(self.stage) + 1])
+            self.handoffs[self.stage] = text
+            self.turns[0] = self._new_turn(STAGES[STAGES.index(self.stage) + 1])
             self.enter(context)
         else:
             return True
@@ -125,7 +179,9 @@ class IRACRouting:
                                                     "allowed_stages": [stage for stage in STAGES if stage != caller]})
             return
         question = redact(question, context.agent.redaction_keys)
-        self.consultations.append({"step": step, "from_stage": caller, "to_stage": target, "question": question})
+        consultation = {"step": step, "call_id": call["id"], "from_stage": caller, "to_stage": target, "question": question}
+        self.consultations.append(consultation)
+        # Complete the native tool pair before suspending the caller, including if a nested question re-enters its stage.
         context.append_tool_result(call["id"], {"forwarded_to": target})
-        self.turns.append(Turn(target, question))
+        self.turns.append(self._new_turn(target, consultation))
         self.enter(context)

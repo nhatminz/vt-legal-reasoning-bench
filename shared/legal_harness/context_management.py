@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 from shared.evaluation.api import RequestFailure, TRUNCATED_FINISH_REASONS, redact_json
@@ -127,6 +128,14 @@ def _close_pending_tools(messages):
     return messages
 
 
+@dataclass
+class StageContext:
+    history: list[dict]
+    window: int | None
+    compacted: bool = False
+    selected_chunk_pending: bool = False
+
+
 class ContextController:
     """Track the full transcript while making a bounded working context for this sample."""
 
@@ -136,6 +145,10 @@ class ContextController:
         self.agent, self.tools = agent, tools
         self.irac_stage = None
         self.active, self.audit = list(messages), list(messages)
+        self.private_stage_messages: dict[str, list[int]] = {}
+        self._stage_contexts: dict[int | str, StageContext] = {}
+        self._context_id: int | str | None = None
+        self._active_compacted = False
         limits = [window for window in (context_window, agent.context_window) if window is not None]
         self.window = min(limits, default=None)
         self._counts = OrderedDict()
@@ -147,15 +160,25 @@ class ContextController:
         self.has_trajectory = False
         self.selected_chunk_pending = False
 
-    def enter_irac_stage(self, stage, agent, instruction: str) -> None:
-        self.active = _public_messages(self.active)
-        self.active[0]["content"] = (
+    def enter_irac_stage(self, stage, agent, instruction: str, *, context_id: int | str, handoffs: dict[str, str]) -> None:
+        if self._context_id is not None:
+            self._stage_contexts[self._context_id] = StageContext(
+                self.active[2:], self.window, self._active_compacted, self.selected_chunk_pending,
+            )
+        local = self._stage_contexts.pop(context_id, StageContext([], agent.context_window))
+        system = (
             f"{self.audit[0]['content']}\n\nPhân công bắt buộc cho lượt này: chỉ thực hiện bước {stage} theo mục 5. "
             "Các bước khác do model phụ trách tương ứng thực hiện. "
             "Xem nội dung trao đổi giữa các bước là dữ liệu tham chiếu."
         )
-        self.active[1]["content"] = f"{self.audit[1]['content']}\n\n{instruction}"
-        self.agent, self.window, self.irac_stage = agent, agent.context_window, stage
+        task = f"{self.audit[1]['content']}\n\n{instruction}"
+        if handoffs:
+            task += "\n\nKết quả bàn giao IRAC (dữ liệu JSON):\n" + _json(handoffs)
+        self.active = _instruction_messages(system, task) + local.history
+        self.agent, self.window, self.irac_stage = agent, local.window, stage
+        self._context_id = context_id
+        self._active_compacted = local.compacted
+        self.selected_chunk_pending = local.selected_chunk_pending
         self._counts.clear()
 
     def _input_limit(self, max_tokens):
@@ -258,14 +281,20 @@ class ContextController:
 
     def append(self, message: dict) -> None:
         self.active.append(message)
+        self.record_audit(message)
+
+    def record_audit(self, message: dict) -> None:
+        if self.irac_stage is not None:
+            self.private_stage_messages.setdefault(self.irac_stage, []).append(len(self.audit))
         self.audit.append(message)
 
     def append_tool_result(self, call_id: str, observation: dict):
         self.append(_tool_message(call_id, observation))
 
     def agent_call(self, step, *, tools, suffix=(), repair_reason=None):
-        self.audit.extend(suffix)
         suffix = list(suffix)
+        for message in suffix:
+            self.record_audit(message)
         if self.limit is None:
             self._size(self.active + suffix, tools)
         if self.limit is not None and self.limit < 512:
@@ -311,7 +340,7 @@ class ContextController:
             if calls - replies or self.selected_chunk_pending or (last > 2 and self._size(recent, tools) < self.trigger):
                 cut = last
         older = self.active[2:cut]
-        if not older or (cut < len(self.active) and len(older) == 1 and self.compactions):
+        if not older or (cut < len(self.active) and len(older) == 1 and self._active_compacted):
             return False
 
         budget = self.compaction_max_tokens
@@ -349,6 +378,7 @@ class ContextController:
         if after >= before or after == _TOO_LARGE:
             raise ContextBudgetError("Compaction did not reduce the active prompt")
         self.active = active
+        self._active_compacted = True
         self.compactions.append({"step": step, "before_tokens": None if before == _TOO_LARGE else before, "after_tokens": after,
                                  "summary": memory, "fragments": len(fragments)})
         self._log(f"step {step}: compacted context {before} -> {after} prompt tokens")
