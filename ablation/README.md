@@ -9,7 +9,7 @@ Ablation dùng pipeline và system prompt nền của E2E-IRAC, dữ liệu `e2e
 | A | Tình tiết, kết quả I và bản bàn giao R | Áp dụng quy định |
 | C | Tình tiết, kết quả I, bản bàn giao R và kết quả A | Tổng hợp kết luận để Judge chấm |
 
-R tự viết bản bàn giao tối đa 6.000 ký tự, gồm tên, số hiệu, Document ID, điều khoản, tóm tắt quy định, hiệu lực và ngoại lệ liên quan. Toàn văn, tool calls, tool responses và reasoning của R nằm trong lịch sử riêng và audit. A và C có context riêng kể cả khi dùng chung endpoint và model.
+R tự viết bản bàn giao gồm tên, số hiệu, Document ID, điều khoản, tóm tắt quy định, hiệu lực và ngoại lệ liên quan. Bản bàn giao và câu trả lời `ask_irac` của R tuân theo ngân sách token và context đã cấu hình. Toàn văn, tool calls, tool responses và reasoning của R nằm trong lịch sử riêng và audit. A và C có context riêng kể cả khi dùng chung endpoint và model.
 
 Bất kỳ bước nào cũng có thể gọi `ask_irac` bằng `target_stage` và `question`. Runner lưu lượt đang chờ và chuyển riêng câu trả lời về đúng lượt đó. Khi được hỏi, R dùng lại lịch sử tra cứu và có thể gọi thêm công cụ corpus. Câu hỏi có thể lồng nhau và dùng chung ngân sách `MAX_STEPS`. Judge chấm kết luận ở lượt C chính.
 

@@ -17,7 +17,7 @@ from shared.legal_harness.context_management import (
 from shared.legal_harness.harness import CONCLUSION_TOOL_NAMES, ToolSession
 from shared.legal_harness.session import context_error_status, conversation_log, dispatch_calls, session_metrics
 
-from .irac import CONSULT_TOOL, IRACRouting, R_HANDOFF_MAX_CHARS, STAGE_TOOLS
+from .irac import CONSULT_TOOL, IRACRouting, STAGE_TOOLS
 
 FINALIZATION_INSTRUCTION = (
     "Ngân sách sử dụng công cụ đã kết thúc. Không tiếp tục gọi công cụ hoặc tìm kiếm thêm thông tin. "
@@ -34,8 +34,8 @@ _REPAIRS = {
                               "bằng câu trả lời ngắn gọn hơn, giữ các thông tin quyết định."),
     "tool_budget_exhausted": (1, "Ngân sách công cụ đã hết. Hoàn thành riêng bước hiện tại bằng văn bản không rỗng "
                                  "dựa trên thông tin đã có."),
-    "rule_handoff": (1, f"Rút gọn kết quả trong {R_HANDOFF_MAX_CHARS} ký tự. Chỉ giữ căn cứ hoặc nội dung "
-                       "được hỏi. Bỏ toàn văn văn bản và lịch sử tra cứu."),
+    "rule_handoff": (1, "Rút gọn kết quả bằng lời của bạn. Chỉ giữ căn cứ cần thiết. "
+                       "Bỏ toàn văn văn bản và lịch sử tra cứu."),
 }
 
 

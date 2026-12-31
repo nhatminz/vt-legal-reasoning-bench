@@ -12,7 +12,6 @@ from shared.legal_harness.harness import RETRIEVAL_TOOLS
 STAGES = ("I", "R", "A", "C")
 MIN_STEPS = 6  # Four stage responses, one search request, and one document read request.
 CONSULT_TOOL = "ask_irac"
-R_HANDOFF_MAX_CHARS = 6000
 NON_RETRIEVAL_TOOLS = [tool for tool in CONCLUSION_TOOLS if tool["function"]["name"] not in RETRIEVAL_TOOLS]
 WORK_TOOLS = {"I": [], "R": CONCLUSION_TOOLS, "A": NON_RETRIEVAL_TOOLS, "C": NON_RETRIEVAL_TOOLS}
 INSTRUCTIONS = {
@@ -30,8 +29,7 @@ RULE_HANDOFF_INSTRUCTION = (
     "Bàn giao ngắn gọn các căn cứ thực sự cần cho A và C. Với mỗi văn bản, ghi tên, số hiệu, "
     "Document ID trong corpus, Điều/Khoản/Điểm liên quan và tóm tắt quy định bằng lời của bạn. "
     "Nêu thông tin hiệu lực, ngoại lệ quan trọng và phần chưa xác minh nếu có. "
-    "Chỉ trả bản bàn giao, không chép toàn văn, nhật ký tra cứu, tool calls, tool responses hoặc reasoning. "
-    f"Giữ bản bàn giao trong {R_HANDOFF_MAX_CHARS} ký tự."
+    "Chỉ trả bản bàn giao, không chép toàn văn, nhật ký tra cứu, tool calls, tool responses hoặc reasoning."
 )
 
 
@@ -129,8 +127,6 @@ class IRACRouting:
     def output_error(self, text: str, trace: list[dict]) -> str | None:
         if self.stage != "R":
             return None
-        if len(text) > R_HANDOFF_MAX_CHARS:
-            return f"R response exceeds {R_HANDOFF_MAX_CHARS} characters"
         if self.turns[-1].consultation is None:
             handoff = " ".join(text.split())
             for row in trace:

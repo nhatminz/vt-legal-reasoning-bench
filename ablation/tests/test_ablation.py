@@ -98,7 +98,8 @@ def benchmark(tmp_path):
 def models():
     observed, errors = [], []
     options = {"consult": False, "fail_conclusion": False, "wrong_role": False, "empty_a": 0,
-               "truncate_c": False, "embedding_failure": None, "invalid_retrieval": False, "copy_rules": False}
+               "truncate_c": False, "embedding_failure": None, "invalid_retrieval": False, "copy_rules": False,
+               "rules": RULES, "timing_rules": TIMING_RULES, "relationship_rules": RELATIONSHIP_RULES}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -187,7 +188,7 @@ def models():
                     assert retrieved[1]["full_content"] == SOURCE
                     if any(item.get("status") == "valid" for item in retrieved):
                         observed.append("R replies A")
-                        return 200, completion(TIMING_RULES)
+                        return 200, completion(options["timing_rules"])
                     observed.append("R checks validity")
                     return 200, completion(None, tool="check_validity",
                                            args={"rule_id": "7", "start": "2024-01-01", "end": "2024-01-01"})
@@ -199,7 +200,7 @@ def models():
                         return 200, ask("I", RELATIONSHIP_ISSUE)
                     if any("relationships" in item for item in retrieved):
                         observed.append("R replies C")
-                        return 200, completion(RELATIONSHIP_RULES)
+                        return 200, completion(options["relationship_rules"])
                     observed.append("R checks relationship")
                     return 200, completion(None, tool="check_relationship", args={"rule_id": "7"})
                 if not retrieved:
@@ -221,12 +222,11 @@ def models():
                     return 200, completion(SOURCE)
                 if options["copy_rules"]:
                     assert "Rút gọn kết quả" in messages[-1]["content"] and SOURCE not in context
-                return 200, completion(RULES)
+                return 200, completion(options["rules"])
 
             assert body["model"] == "model-AC"
-            assert handoffs.get("I") == ISSUE and handoffs.get("R") == RULES
             if stage == "A":
-                assert handoffs == {"I": ISSUE, "R": RULES}
+                assert handoffs == {"I": ISSUE, "R": options["rules"]}
                 if APPLICATION_QUESTION in instruction:
                     assert not context and not replies
                     observed.append("A replies C")
@@ -234,13 +234,13 @@ def models():
                 observed.append("A")
                 if observed.count("A") <= options["empty_a"]:
                     return 200, completion("  " if observed.count("A") == 2 else None)
-                if options["consult"] and TIMING_RULES not in replies:
+                if options["consult"] and options["timing_rules"] not in replies:
                     return 200, ask("R", TIMING_QUESTION)
                 assert APPLICATION not in context
                 return 200, completion(APPLICATION)
             assert stage == "C"
-            assert handoffs == {"I": ISSUE, "R": RULES, "A": APPLICATION}
-            assert TIMING_RULES not in replies and PRELIM_REPLY not in context
+            assert handoffs == {"I": ISSUE, "R": options["rules"], "A": APPLICATION}
+            assert options["timing_rules"] not in replies and PRELIM_REPLY not in context
             observed.append("C")
             if options["wrong_role"] and not any(item.get("error_type") == "tool_not_allowed" for item in observations):
                 return 200, completion(None, tool="search_legal_rules", args={"query": "C không tra trực tiếp"})
@@ -251,7 +251,7 @@ def models():
             if options["truncate_c"]:
                 assert "DRAFT_NOT_FOR_CONTEXT" not in json.dumps(messages)
                 assert "ngắn gọn hơn" in messages[-1]["content"]
-            if options["consult"] and RELATIONSHIP_RULES not in replies:
+            if options["consult"] and options["relationship_rules"] not in replies:
                 return 200, ask("R", RELATIONSHIP_QUESTION)
             if options["consult"] and APPLICATION_REPLY not in replies:
                 return 200, ask("A", APPLICATION_QUESTION)
@@ -348,9 +348,19 @@ def test_nested_consultation_reenters_r_with_complete_private_tool_pairs():
     assert RULES in context.active[1]["content"] and APPLICATION_REPLY not in context.active[1]["content"]
 
 
-def test_stage_context_isolation_and_nested_consultations_with_shared_a_c_endpoint(benchmark, models):
+@pytest.mark.parametrize("long_r_outputs", [False, True], ids=["standard", "r-outputs-over-6000-characters"])
+def test_stage_context_isolation_and_nested_consultations_with_shared_a_c_endpoint(benchmark, models, long_r_outputs):
     env, observed, options = models
     options["consult"] = True
+    if long_r_outputs:
+        details = "\n".join(
+            f"Điều {number}. Đối chiếu điều kiện, ngoại lệ và thời điểm áp dụng của quy định."
+            for number in range(1, 100)
+        )
+        for field in ("rules", "timing_rules", "relationship_rules"):
+            options[field] += "\n" + details
+            assert len(options[field]) > 6000
+        env["R_MAX_OUTPUT_TOKENS"] = "4096"
     config = load_config({**env, **benchmark})
     summary = asyncio.run(run(config, judge_transport=httpx.MockTransport(judge)))
     assert summary["score_complete"] and summary["e2e_score"] == 1.0
@@ -360,6 +370,7 @@ def test_stage_context_isolation_and_nested_consultations_with_shared_a_c_endpoi
                         "R checks relationship", "R replies C", "C", "A replies C", "C"]
     assert summary["harness"]["tool_counts"]["check_validity"] == 1
     assert summary["harness"]["tool_counts"]["check_relationship"] == 1
+    assert summary["harness"]["repair_calls"] == 0
     assert summary["api_calls_by_stage"] == {"generation": 22, "evaluation": 1}
     assert summary["irac_models"] == {"I": "model-I", "R": "model-R", "A": "model-AC", "C": "model-AC"}
     assert config.stage_endpoints["A"] is not config.stage_endpoints["C"]
@@ -376,8 +387,10 @@ def test_stage_context_isolation_and_nested_consultations_with_shared_a_c_endpoi
         ("C", "A", APPLICATION_QUESTION),
     ]
     conversation = trace["conversation"]
-    assert conversation["irac_handoffs"] == {"I": ISSUE, "R": RULES, "A": APPLICATION}
-    assert RELATIONSHIP_RULES in [event["answer"] for event in questions]
+    assert conversation["irac_handoffs"] == {"I": ISSUE, "R": options["rules"], "A": APPLICATION}
+    assert {(event["from_stage"], event["answer"]) for event in questions if event["to_stage"] == "R"} == {
+        ("A", options["timing_rules"]), ("C", options["relationship_rules"]),
+    }
     private = conversation["private_stage_message_indices"]
     messages = conversation["messages"]
     assert any(SOURCE == json.loads(messages[i]["content"]).get("full_content")
