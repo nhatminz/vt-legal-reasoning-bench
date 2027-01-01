@@ -89,6 +89,7 @@ def benchmark(tmp_path):
         "rubrics": {"criteria": [{"criterion_id": "C1", "description": "GOLD_RUBRIC", "evidence": "GOLD_EVIDENCE"}]},
     }])
     return {"INPUT_JSONL": str(dataset), "OUTPUT_DIR": str(tmp_path / "runs"), "RUN_ID": "cascade",
+            "ABLATION_CONTEXT_MODE": "private",
             "CORPUS_DIR": str(root), "EMBEDDING_MODEL": "fixture-embedder", "EXPECTED_COUNT": "1",
             "GENERATOR_CONTEXT_WINDOW": "16384", "JUDGE_CONTEXT_WINDOW": "16384",
             "GENERATOR_MAX_OUTPUT_TOKENS": "2048", "API_MAX_RETRIES": "0", "RETRY_BACKOFF_SECONDS": "0"}
@@ -99,7 +100,8 @@ def models():
     observed, errors = [], []
     options = {"consult": False, "fail_conclusion": False, "wrong_role": False, "empty_a": 0,
                "truncate_c": False, "embedding_failure": None, "invalid_retrieval": False, "copy_rules": False,
-               "rules": RULES, "timing_rules": TIMING_RULES, "relationship_rules": RELATIONSHIP_RULES}
+               "rules": RULES, "timing_rules": TIMING_RULES, "relationship_rules": RELATIONSHIP_RULES,
+               "shared_models": None}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -133,6 +135,10 @@ def models():
             role_prompt = messages[0]["content"]
             assert role_prompt.startswith(strategy_prompt("irac") + "\n\n")
             stage = next(stage for stage in STAGES if f"chỉ thực hiện bước {stage} theo mục 5" in role_prompt)
+            if options["shared_models"] is not None:
+                result = self.answer_shared(body, stage)
+                result["usage"] = {"prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000}
+                return 200, result
             instruction, _, packet = messages[1]["content"].partition("\n\nKết quả bàn giao IRAC (dữ liệu JSON):\n")
             handoffs = json.loads(packet) if packet else {}
             assert instruction.startswith(f"{FACTS}\n\n{INSTRUCTIONS[stage]}")
@@ -256,6 +262,69 @@ def models():
             if options["consult"] and APPLICATION_REPLY not in replies:
                 return 200, ask("A", APPLICATION_QUESTION)
             return (503, {}) if options["fail_conclusion"] else (200, completion(CONCLUSION))
+
+        def answer_shared(self, body, stage):
+            messages = body["messages"]
+            scope = messages[0]["content"]
+            assert body["model"] == options["shared_models"][stage]
+            assert messages[1] == {"role": "user", "content": FACTS}
+            assert sum(item["content"] == FACTS for item in messages) == 1
+            assert "Kết quả bàn giao IRAC (dữ liệu JSON)" not in json.dumps(messages, ensure_ascii=False)
+            assert_tool_pairs(messages)
+            text = [item["content"] for item in messages if item["role"] == "assistant"]
+            observations = [json.loads(item["content"]) for item in messages if item["role"] == "tool"]
+            tool_names = {tool["function"]["name"] for tool in body.get("tools", ())}
+            assert bool(tool_names & {"search_legal_rules", "get_legal_rule"}) == (stage == "R")
+            observed.append(stage)
+            if stage == "I":
+                if "Trả lời câu hỏi của bước R" in scope:
+                    assert ISSUE in text and any(item.get("full_content") == SOURCE for item in observations)
+                    return completion(ISSUE_CLARIFIED)
+                assert len(messages) == 2
+                return completion(ISSUE)
+            assert ISSUE in text
+            if stage == "R" and RULES not in text:
+                if not observations:
+                    return completion(None, tool="search_legal_rules", args={"query": "tìm Điều 7", "top_k": 1})
+                if options["embedding_failure"]:
+                    assert observations[-1]["error"] == "HTTP 503 (Nemotron embedding unavailable)"
+                    return completion(RULES)
+                search = {"results": [{"id": "7", "title": "Văn bản từ corpus"}]}
+                assert observations[0] == search
+                if len(observations) == 1:
+                    return completion(None, tool="get_legal_rule", args={"rule_id": "7"})
+                assert observations[1]["full_content"] == SOURCE
+                return completion(RULES)
+            if options["embedding_failure"]:
+                return completion(APPLICATION if stage == "A" else CONCLUSION)
+            assert RULES in text and any(item.get("full_content") == SOURCE for item in observations)
+            if stage == "R":
+                if "Trả lời câu hỏi của bước C" in scope:
+                    if any("relationships" in item for item in observations):
+                        return completion(RELATIONSHIP_RULES)
+                    return completion(None, tool="check_relationship", args={"rule_id": "7"})
+                assert "Trả lời câu hỏi của bước A" in scope
+                if ISSUE_CLARIFIED not in text:
+                    return ask("I", ISSUE_QUESTION)
+                if not any(item.get("status") == "valid" for item in observations):
+                    return completion(None, tool="check_validity",
+                                      args={"rule_id": "7", "start": "2024-01-01", "end": "2024-01-01"})
+                return completion(TIMING_RULES)
+            if stage == "A":
+                if options["empty_a"]:
+                    return completion(None)
+                if not any(item.get("path") == "analysis.txt" for item in observations):
+                    return completion(None, tool="create_file", args={"path": "analysis.txt", "content": "Ghi chú A"})
+                if TIMING_RULES not in text:
+                    return ask("R", TIMING_QUESTION)
+                return completion(APPLICATION)
+            assert APPLICATION in text and TIMING_RULES in text
+            assert any(item.get("path") == "analysis.txt" for item in observations)
+            assert any(item.get("status") == "valid" for item in observations)
+            if RELATIONSHIP_RULES not in text:
+                return ask("R", RELATIONSHIP_QUESTION)
+            assert any("relationships" in item for item in observations)
+            return completion(CONCLUSION)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -436,6 +505,75 @@ def test_r_repairs_full_document_handoff_on_same_model(benchmark, models):
     [trace] = read_traces(config)
     repair = next(call for call in trace["calls"] if call.get("repair_reason") == "rule_handoff")
     assert repair["irac_stage"] == "R" and trace["conversation"]["irac_handoffs"]["R"] == RULES
+
+
+@pytest.mark.parametrize("homogeneous", [False, True], ids=["heterogeneous", "homogeneous"])
+def test_shared_ablation_replays_grounded_evidence_and_nested_consultations(benchmark, models, homogeneous):
+    env, observed, options = models
+    if homogeneous:
+        env.update({f"{stage}_MODEL": "qwen-control" for stage in STAGES})
+    else:
+        for stage in ("A", "C"):
+            env[f"{stage}_BASE_URL"] = env[f"{stage}_BASE_URL"].replace("127.0.0.1", "localhost")
+    options["shared_models"] = {stage: env[f"{stage}_MODEL"] for stage in STAGES}
+    settings = {**env, **benchmark}
+    del settings["ABLATION_CONTEXT_MODE"]
+    config = load_config(settings)
+    assert config.ablation_context_mode == "shared"
+    result = asyncio.run(run(config, judge_transport=httpx.MockTransport(judge)))
+    assert result["score_complete"] and result["e2e_score"] == 1
+    assert result["ablation_context_mode"] == "shared"
+    assert observed == ["I", "R", "embedding", "R", "R", "A", "A", "R", "I", "R", "R", "A", "C", "R", "R", "C"]
+    harness = result["harness"]
+    assert harness["llm_steps"] == 15 and harness["tool_calls"] == 5 and harness["consultation_calls"] == 3
+    assert harness["agent_token_usage"]["total_tokens"] == 15000
+    assert harness["irac_stages"]["R"]["token_usage"]["total_tokens"] == 8000
+    [trace] = read_traces(config)
+    conversation = trace["conversation"]
+    assert_tool_pairs(conversation["messages"])
+    assert [(row["from_stage"], row["to_stage"], row["reason"]) for row in conversation["irac_transitions"]] == [
+        (None, "I", "start"), ("I", "R", "advance"), ("R", "A", "advance"), ("A", "R", "consult"),
+        ("R", "I", "consult"), ("I", "R", "return"), ("R", "A", "return"), ("A", "C", "advance"),
+        ("C", "R", "consult"), ("R", "C", "return"),
+    ]
+    assert all(call["model"] == options["shared_models"][call["irac_stage"]] for call in trace["calls"])
+    assert all(call["endpoint"].startswith(env[f"{call['irac_stage']}_BASE_URL"]) for call in trace["calls"])
+    snapshot = json.loads((config.run_dir / "config.json").read_text())
+    identity = snapshot["identity"]
+    assert identity["ablation_context_mode"] == "shared"
+    assert all(len(endpoint["prompt_sha256"]) == 64 for endpoint in identity["irac_endpoints"].values())
+    with gzip.open(config.run_dir / trace["trajectory"], "rt", encoding="utf-8") as stream:
+        requests = [json.loads(line) for line in stream]
+    first_c = next(request for request in requests if request["irac_stage"] == "C")
+    assert SOURCE.strip() in [json.loads(msg["content"]).get("full_content", "").strip()
+                              for msg in first_c["wire_messages"] if msg["role"] == "tool"]
+    assert first_c["model"] == options["shared_models"]["C"]
+    if homogeneous:
+        with pytest.raises(ValueError, match="Resume fingerprint mismatch.*ablation_context_mode"):
+            asyncio.run(run(load_config({**settings, "RESUME": "1", "ABLATION_CONTEXT_MODE": "private"}),
+                            judge_transport=httpx.MockTransport(judge)))
+
+
+@pytest.mark.parametrize("case", ["retrieval_failure", "empty_answer"])
+def test_shared_ablation_uses_e2e_agent_error_policy(benchmark, models, case):
+    env, observed, options = models
+    options["shared_models"] = {stage: env[f"{stage}_MODEL"] for stage in STAGES}
+    if case == "retrieval_failure":
+        options["embedding_failure"] = "embedding"
+    else:
+        options["empty_a"] = 1
+    config = load_config({**env, **benchmark, "ABLATION_CONTEXT_MODE": "shared", "MODE": "generate-only"})
+    result = asyncio.run(run(config))
+    assert "preflight" not in observed and result["harness"]["repair_calls"] == 0
+    if case == "retrieval_failure":
+        assert result["counts"]["generated"] == 1 and result["harness"]["retrieval_errors"] == 1
+    else:
+        assert observed.count("A") == 1 and result["failures"][0]["error_type"] == "empty_answer"
+
+
+def test_context_mode_rejects_unknown_values(benchmark):
+    with pytest.raises(ValueError, match="ABLATION_CONTEXT_MODE must be shared or private"):
+        load_config({**benchmark, "MODE": "validate-only", "ABLATION_CONTEXT_MODE": "invalid"})
 
 
 @pytest.mark.parametrize("failure_at", ["preflight", "embedding"])

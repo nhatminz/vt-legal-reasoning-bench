@@ -14,6 +14,7 @@ class E2EConfig(AgentSettings):
     strategy: str
     corpus_dir: Path
     stage_endpoints: dict[str, Endpoint] = field(default_factory=dict)
+    ablation_context_mode: str | None = None
 
     @property
     def mode(self) -> str:

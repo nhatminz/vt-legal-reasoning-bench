@@ -1,35 +1,43 @@
 # E2E ablation với bốn model IRAC
 
-Ablation dùng pipeline và system prompt nền của E2E-IRAC, dữ liệu `e2e/input/e2e_latest.jsonl`, công cụ tra cứu và Judge CMDRS. Các bước bàn giao kết quả đã hoàn thành.
+Ablation dùng pipeline và system prompt nền của E2E-IRAC, dữ liệu `e2e/input/e2e_latest.jsonl`, công cụ tra cứu và Judge CMDRS. Runner chỉ gửi `facts_clean` ở đầu vụ việc và chọn model theo thứ tự I → R → A → C.
 
-| Bước | Context đầu vào | Nhiệm vụ |
-| --- | --- | --- |
-| I | Tình tiết | Xác định vấn đề pháp lý |
-| R | Tình tiết, kết quả I và lịch sử riêng của R | Tra corpus và bàn giao căn cứ |
-| A | Tình tiết, kết quả I và bản bàn giao R | Áp dụng quy định |
-| C | Tình tiết, kết quả I, bản bàn giao R và kết quả A | Tổng hợp kết luận để Judge chấm |
+- `ABLATION_CONTEXT_MODE=shared` là mặc định. Các lượt dùng một context, gồm output của các bước trước và kết quả công cụ thực tế. Khi R nhận một đoạn đã qua chunk scoring, A và C tiếp tục từ đoạn đó. Runner dùng tokenizer, context window và ngân sách đầu ra của model đang hoạt động, rồi chạy compaction của E2E khi cần.
+- `ABLATION_CONTEXT_MODE=private` dùng context riêng và các bản bàn giao của ablation cũ. A và C nhận bản tóm tắt của R, còn lịch sử retrieval riêng được dùng lại khi hỏi R. Chế độ này giữ preflight embedding/FAISS và chính sách repair theo bước của ablation cũ.
 
-R tự viết bản bàn giao gồm tên, số hiệu, Document ID, điều khoản, tóm tắt quy định, hiệu lực và ngoại lệ liên quan. Bản bàn giao và câu trả lời `ask_irac` của R tuân theo ngân sách token và context đã cấu hình. Toàn văn, tool calls, tool responses và reasoning của R nằm trong lịch sử riêng và audit. A và C có context riêng kể cả khi dùng chung endpoint và model.
+Bất kỳ bước nào cũng có thể gọi `ask_irac` bằng `target_stage` và `question`. Runner xác nhận tool call trước khi chuyển lượt, hỗ trợ câu hỏi lồng nhau và tiếp tục đúng lượt đang chờ. Trong `shared`, các bước sau tiếp tục thấy lượt hỏi đáp và kết quả xác minh có trong context. Chỉ R được trực tiếp truy xuất corpus. Judge chấm kết luận ở lượt C chính.
 
-Bất kỳ bước nào cũng có thể gọi `ask_irac` bằng `target_stage` và `question`. Runner lưu lượt đang chờ và chuyển riêng câu trả lời về đúng lượt đó. Khi được hỏi, R dùng lại lịch sử tra cứu và có thể gọi thêm công cụ corpus. Câu hỏi có thể lồng nhau và dùng chung ngân sách `MAX_STEPS`. Judge chấm kết luận ở lượt C chính.
-
-Trước khi sinh, runner thử embedding một truy vấn, tìm bằng FAISS và đọc một văn bản. Lỗi hạ tầng retrieval trong lúc sinh được ghi là lỗi kỹ thuật của mẫu. Tool sai quyền, tham số sai và ID không tồn tại trả lỗi cho model để sửa lượt gọi. Khi nội dung trả về rỗng, runner thử lại cùng vai trò tối đa hai lần. Hội thoại lưu lý do repair, lượt gọi và token usage.
+E2E-IRAC baseline dùng một model tự điều phối công việc. Ablation thêm chỉ dẫn chuyển vai, giới hạn quyền tra cứu cho R và dành một phần ngân sách lượt cho các bước còn lại. `MAX_STEPS` đếm lượt agent chính trên toàn vụ việc, gồm các lượt hỏi lại. API retries và các request phụ như compaction được thống kê riêng. `shared` dùng cùng cách trả lỗi retrieval cho model, xử lý generation lỗi và chấm điểm như baseline. Reasoning mặc định dùng `GENERATOR_REASONING_FIELD=omit`. Các trường reasoning cũng được loại khỏi active context khi chuyển sang model hoặc endpoint khác.
 
 ## Chạy thử
 
-Điền tên model đúng như server đã serve. Có thể sửa mặc định trong script hoặc ghi đè bằng biến môi trường.
+Đặt tên model và endpoint theo cấu hình server. Dùng cùng tập mẫu, corpus, embedding, cấu hình Judge và ngân sách inference với baseline khi so sánh.
 
 ```bash
-I_BASE_URL=http://127.0.0.1:8101/v1 I_MODEL='model-I' \
-R_BASE_URL=http://127.0.0.1:8102/v1 R_MODEL='model-R' \
-A_BASE_URL=http://127.0.0.1:8103/v1 A_MODEL='model-A' \
-C_BASE_URL=http://127.0.0.1:8104/v1 C_MODEL='model-C' \
-CORPUS_DIR="$PWD/RuleRecall/input/vietnamese-legal-corpus" \
-EMBEDDING_BASE_URL=http://127.0.0.1:8002/v1 EMBEDDING_MODEL='Nemotron-3-Embed-8B-BF16' \
-JUDGE_BASE_URL=http://172.29.116.48:8000/v1 JUDGE_MODEL='DeepSeek-V4.1-Flash-1017' \
-LIMIT=10 WORKERS=5 RUN_ID=irac-cascade-smoke \
+QWEN38_URL=http://127.0.0.1:8101/v1
+QWEN38_MODEL=Qwen3.8
+QWEN4_URL=http://127.0.0.1:8102/v1
+QWEN4_MODEL=Qwen4
+export CORPUS_DIR="$PWD/RuleRecall/input/vietnamese-legal-corpus"
+export EMBEDDING_BASE_URL=http://127.0.0.1:8002/v1 EMBEDDING_MODEL=Nemotron-3-Embed-8B-BF16
+export JUDGE_BASE_URL=http://172.29.116.48:8000/v1 JUDGE_MODEL=DeepSeek-V4.1-Flash-1017
+
+ABLATION_CONTEXT_MODE=shared MODE=full LIMIT=all RUN_ID=shared-qwen38-ir-qwen4-ac \
+I_BASE_URL="$QWEN38_URL" I_MODEL="$QWEN38_MODEL" \
+R_BASE_URL="$QWEN38_URL" R_MODEL="$QWEN38_MODEL" \
+A_BASE_URL="$QWEN4_URL" A_MODEL="$QWEN4_MODEL" \
+C_BASE_URL="$QWEN4_URL" C_MODEL="$QWEN4_MODEL" \
+bash ablation/scripts/evaluate_ablation.sh
+
+ABLATION_CONTEXT_MODE=shared MODE=full LIMIT=all RUN_ID=shared-qwen38-control \
+I_BASE_URL="$QWEN38_URL" I_MODEL="$QWEN38_MODEL" \
+R_BASE_URL="$QWEN38_URL" R_MODEL="$QWEN38_MODEL" \
+A_BASE_URL="$QWEN38_URL" A_MODEL="$QWEN38_MODEL" \
+C_BASE_URL="$QWEN38_URL" C_MODEL="$QWEN38_MODEL" \
 bash ablation/scripts/evaluate_ablation.sh
 ```
+
+Control Qwen3.8 đo ảnh hưởng của điều phối theo bước ngay cả khi cả bốn bước dùng cùng model. Báo cáo điểm control riêng với điểm E2E-IRAC baseline.
 
 - `MODE=full` sinh và chấm trong cùng run. Hãy dùng cùng Judge và cùng mẫu với baseline E2E-IRAC để đối chiếu `e2e_score` và `score_coverage`.
 - `MODE=generate-only` sinh bằng bốn endpoint và dịch vụ embedding cho R. Để chấm sau, chuyển dataset gốc cùng `generations.jsonl` và `config.json` đặt cạnh nhau.
@@ -38,7 +46,9 @@ bash ablation/scripts/evaluate_ablation.sh
 - `WORKERS` và `GENERATOR_CONCURRENCY` giới hạn số mẫu đang sinh. `I_CONCURRENCY` đến `C_CONCURRENCY` giới hạn số request đồng thời của từng bước. `JUDGE_CONCURRENCY` giới hạn request Judge.
 - Cả bốn endpoint cần hỗ trợ native tool calls. `CORPUS_DIR` mặc định lấy corpus E2E nếu có, hoặc corpus trong `RuleRecall/input`. `MAX_STEPS` là ngân sách lượt agent cho cả vụ việc, mặc định 64 và tối thiểu 6. `TOKEN_COUNT_MODE`, `TOKEN_COUNT_URL` và `EMBEDDING_*` có cùng cách dùng như E2E. Khi endpoint thiếu `/tokenize`, dùng `TOKEN_COUNT_MODE=estimate` và đặt context window cho các model nếu `/v1/models` thiếu thông tin.
 
-Kết quả nằm trong `ablation/outputs/<RUN_ID>/`. `conversations/` lưu audit đầy đủ, kết quả bàn giao trong `irac_handoffs` và các lượt hỏi đáp trong `irac_consultations`. `private_stage_message_indices` trỏ tới các tin nhắn riêng của từng bước trong audit. `trajectories/` lưu context thực gửi theo từng request khi bật `SAVE_TRAJECTORIES`. Khi chạy lại với `RESUME=1`, giữ cùng `RUN_ID`, dữ liệu và cấu hình. Runner giữ các mẫu đã có kết luận và chạy lại các mẫu còn thiếu kết luận. Dùng `RUN_ID` mới khi chuyển từ pipeline ablation cũ sang pipeline này.
+Kết quả nằm trong `ablation/outputs/<RUN_ID>/`. `config.json` lưu context mode, routing, prompt hashes, corpus, embedding và các cấu hình inference trong fingerprint. `conversations/` lưu audit, kết quả truy xuất, chuyển bước, các lượt hỏi đáp, compaction và kết luận. `trajectories/` lưu context thực gửi, model và số token input của từng request khi bật `SAVE_TRAJECTORIES` (mặc định bật). `summary.json` ghi số lượt model, tool, consultation, repair, compaction, token usage từng bước và toàn run, số mẫu đã chấm, coverage và lỗi.
+
+Với `RESUME=1`, dùng cùng `RUN_ID`, context mode và cấu hình tương thích. Dùng ID mới khi đổi mode hoặc chuyển từ bản cũ. `judge-only` kế thừa context mode từ run nguồn và ghi `private` cho các artifact cũ chưa có trường này.
 
 ## Chấm generation đã lưu
 
@@ -48,5 +58,3 @@ GENERATION_JSONL="$PWD/ablation/outputs/irac-cascade-smoke/generations.jsonl" \
 JUDGE_BASE_URL=http://172.29.116.48:8000/v1 JUDGE_MODEL='DeepSeek-V4.1-Flash-1017' \
 bash ablation/scripts/evaluate_ablation.sh
 ```
-
-Để cô lập tác động của việc chọn model theo bước, chạy thêm cùng pipeline với một model cho cả I, R, A và C trên cùng tập mẫu, corpus và Judge.

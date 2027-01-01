@@ -7,6 +7,7 @@ export PROJECT_ROOT="${PROJECT_ROOT:-${BENCHMARK_ROOT}/ablation}"
 export INPUT_JSONL="${INPUT_JSONL:-${BENCHMARK_ROOT}/e2e/input/e2e_latest.jsonl}"
 export OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_ROOT}/outputs}"
 export CORPUS_DIR="${CORPUS_DIR:-}"
+export ABLATION_CONTEXT_MODE="${ABLATION_CONTEXT_MODE:-shared}"
 
 export I_BASE_URL="${I_BASE_URL:-http://127.0.0.1:8101/v1}"
 export I_MODEL="${I_MODEL:-}"

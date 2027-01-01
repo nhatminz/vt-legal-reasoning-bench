@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 
-from shared.evaluation.api import redact
+from shared.evaluation.api import TOKEN_FIELDS, redact
 from shared.evaluation.schema import require_text
 from shared.evaluation.storage import strict_json
 from shared.legal_harness.chat import CONCLUSION_TOOLS
@@ -31,6 +31,12 @@ RULE_HANDOFF_INSTRUCTION = (
     "Nêu thông tin hiệu lực, ngoại lệ quan trọng và phần chưa xác minh nếu có. "
     "Chỉ trả bản bàn giao, không chép toàn văn, nhật ký tra cứu, tool calls, tool responses hoặc reasoning."
 )
+SHARED_INSTRUCTIONS = {**INSTRUCTIONS, "R": "Thực hiện bước R theo mục 5 và xác minh căn cứ bằng công cụ tra cứu."}
+
+
+def stage_instruction(stage: str, mode: str) -> str:
+    instructions = SHARED_INSTRUCTIONS if mode == "shared" else INSTRUCTIONS
+    return f"{instructions[stage]} {CONSULT_INSTRUCTION}"
 
 
 def _consult_tool(stage: str) -> dict:
@@ -54,6 +60,12 @@ def _consult_tool(stage: str) -> dict:
 
 
 STAGE_TOOLS = {stage: [*WORK_TOOLS[stage], _consult_tool(stage)] for stage in STAGES}
+SHARED_WORK_TOOLS = {**WORK_TOOLS, "I": NON_RETRIEVAL_TOOLS}
+SHARED_STAGE_TOOLS = {**STAGE_TOOLS, "I": [*NON_RETRIEVAL_TOOLS, *STAGE_TOOLS["I"]]}
+
+
+def stage_tools(stage: str, mode: str) -> list[dict]:
+    return (SHARED_STAGE_TOOLS if mode == "shared" else STAGE_TOOLS)[stage]
 
 
 @dataclass(frozen=True)
@@ -69,11 +81,13 @@ class Turn:
 
 
 class IRACRouting:
-    def __init__(self, agents):
+    def __init__(self, agents, context_mode: str = "private"):
         self.agents = agents
+        self.context_mode = context_mode
         self.turns = [Turn("I", 0)]
         self._next_turn = 1
         self.consultations = []
+        self.transitions = []
         self.handoffs: dict[str, str] = {}
 
     def _new_turn(self, stage, consultation=None) -> Turn:
@@ -85,9 +99,19 @@ class IRACRouting:
     def stage(self) -> str:
         return self.turns[-1].stage
 
-    def enter(self, context, *, initial=False, reply=None) -> None:
+    @property
+    def shared(self) -> bool:
+        return self.context_mode == "shared"
+
+    def enter(self, context, *, initial=False, reply=None, step=0) -> None:
         turn = self.turns[-1]
-        instruction = f"{INSTRUCTIONS[turn.stage]} {CONSULT_INSTRUCTION}"
+        instruction = stage_instruction(turn.stage, self.context_mode)
+        reason = "start" if initial else "return" if reply else "consult" if turn.consultation else "advance"
+        self.transitions.append({"step": step, "from_stage": context.irac_stage, "to_stage": turn.stage,
+                                 "turn": turn.number, "reason": reason})
+        if self.shared:
+            self._enter_shared(context, turn, instruction, initial, reply)
+            return
         if turn.consultation is not None:
             caller = turn.consultation["from_stage"]
             question = json.dumps(turn.consultation["question"], ensure_ascii=False)
@@ -112,6 +136,20 @@ class IRACRouting:
             else:
                 context.record_audit(note)
 
+    def _enter_shared(self, context, turn: Turn, instruction: str, initial: bool, reply: dict | None) -> None:
+        note = f"Tiếp tục bước {turn.stage}."
+        if turn.consultation is not None:
+            caller = turn.consultation["from_stage"]
+            instruction += f" Trả lời câu hỏi của bước {caller} trong phạm vi bước {turn.stage}."
+            if reply is None:
+                question = json.dumps(turn.consultation["question"], ensure_ascii=False)
+                note = f"Bước {caller} hỏi (dữ liệu JSON):\n{question}"
+        if reply is not None:
+            note = f"Bước {reply['to_stage']} đã trả lời. Tiếp tục lượt {turn.stage} đang thực hiện."
+        context.enter_irac_stage(turn.stage, self.agents[turn.stage], instruction)
+        if not initial:
+            context.append({"role": "user", "content": note})
+
     def tools(self, steps_left: int) -> list[dict]:
         # Reserve one turn to finish each suspended and remaining primary stage.
         primary = self.turns[0].stage
@@ -122,10 +160,12 @@ class IRACRouting:
         if available <= 0:
             return []
         # A consultation needs a reply, a resumed turn, and room to search and read in R.
-        return STAGE_TOOLS[self.stage] if available >= 4 else WORK_TOOLS[self.stage]
+        if available >= 4:
+            return stage_tools(self.stage, self.context_mode)
+        return (SHARED_WORK_TOOLS if self.shared else WORK_TOOLS)[self.stage]
 
     def output_error(self, text: str, trace: list[dict]) -> str | None:
-        if self.stage != "R":
+        if self.shared or self.stage != "R":
             return None
         if self.turns[-1].consultation is None:
             handoff = " ".join(text.split())
@@ -140,15 +180,15 @@ class IRACRouting:
                         return "R handoff copies a complete corpus document"
         return None
 
-    def finish(self, context, text: str) -> bool:
+    def finish(self, context, text: str, *, step=0) -> bool:
         if len(self.turns) > 1:
             reply = self.turns.pop().consultation
             reply["answer"] = text
-            self.enter(context, reply=reply)
+            self.enter(context, reply=reply, step=step)
         elif self.stage != "C":
             self.handoffs[self.stage] = text
             self.turns[0] = self._new_turn(STAGES[STAGES.index(self.stage) + 1])
-            self.enter(context)
+            self.enter(context, step=step)
         else:
             return True
         return False
@@ -180,4 +220,20 @@ class IRACRouting:
         # Complete the native tool pair before suspending the caller, including if a nested question re-enters its stage.
         context.append_tool_result(call["id"], {"forwarded_to": target})
         self.turns.append(self._new_turn(target, consultation))
-        self.enter(context)
+        self.enter(context, step=step)
+
+    def stage_metrics(self, context, trace: list[dict]) -> dict:
+        metrics = {}
+        for stage in STAGES:
+            requests = [call for call in context.requests if call["irac_stage"] == stage]
+            metrics[stage] = {
+                "model_turns": sum(context.audit[i]["role"] == "assistant"
+                                   for i in context.private_stage_messages.get(stage, ())),
+                "llm_requests": len(requests),
+                "tool_calls": sum(call["irac_stage"] == stage for call in trace),
+                "consultation_calls": sum(call["from_stage"] == stage for call in self.consultations),
+                "repair_calls": sum("repair_reason" in call for call in requests),
+                "compaction_calls": sum(call["kind"].startswith("compaction") for call in requests),
+                "token_usage": {key: sum(call.get("usage", {}).get(key, 0) for call in requests) for key in TOKEN_FIELDS},
+            }
+        return metrics

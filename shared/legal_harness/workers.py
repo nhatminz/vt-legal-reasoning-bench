@@ -125,7 +125,7 @@ def run_worker(prompt: str, sample_id: str) -> dict:
 
 def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, skill: str,
                         worker_count: int, task, *, redaction_keys: tuple[str, ...] = (),
-                        stage_endpoints=None) -> ProcessPoolExecutor:
+                        stage_endpoints=None, task_kwargs=None) -> ProcessPoolExecutor:
     if find_spec("faiss") is None:
         raise ValueError(f"FAISS is required for legal retrieval. Install it with "
                          f"{shlex.quote(sys.executable)} -m pip install 'faiss-cpu>=1.7.4,<2'")
@@ -133,7 +133,8 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
     manager = stack.enter_context(CorpusManager(ctx=context))
     embedding = {"base_url": config.embedding_url, "model": embedding_model, "api_key": config.embedding_key,
                  "timeout": config.embedding_timeout, "max_retries": run.api_max_retries, "backoff": run.retry_backoff}
-    database = _open_corpus(manager, config, embedding, preflight=bool(stage_endpoints),
+    preflight = bool(stage_endpoints) and (task_kwargs or {}).get("ablation_context_mode") != "shared"
+    database = _open_corpus(manager, config, embedding, preflight=preflight,
                             keys=(config.embedding_key, *redaction_keys))
     endpoints = stage_endpoints or {None: run.generator}
     client_options = {}
@@ -156,7 +157,7 @@ def start_agent_workers(stack: ExitStack, config, run, embedding_model: str, ski
                     "score_max_tokens": config.chunk_score_max_tokens,
                     "compaction_max_tokens": config.compaction_max_tokens,
                     "trajectory_root": run.run_dir / "trajectories" if config.save_trajectories else None,
-                    "verbosity": config.verbosity}
+                    "verbosity": config.verbosity, **(task_kwargs or {})}
     return stack.enter_context(ProcessPoolExecutor(
         max_workers=worker_count, mp_context=context, initializer=_init_worker,
         initargs=(database, client_options, task, task_options),

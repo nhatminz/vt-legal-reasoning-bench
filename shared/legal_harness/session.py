@@ -16,7 +16,7 @@ _TOOL_FILE_FIELDS = {"create_file": ("path", "content"), "append_file": ("path",
 CONTEXT_COUNTERS = ("llm_requests", "chunk_scoring_calls", "compactions", "compaction_calls", "repair_calls")
 
 
-def dispatch_calls(session, calls, step, keys, trace, context, *, allowed_tools=None) -> None:
+def dispatch_calls(session, calls, step, keys, trace, context, *, allowed_tools=None, fail_on_retrieval_error=True) -> None:
     for index, call in enumerate(calls):
         function = call["function"]
         action = function["name"]
@@ -35,14 +35,14 @@ def dispatch_calls(session, calls, step, keys, trace, context, *, allowed_tools=
             observation = session.dispatch(action, arguments)
         except ToolArgumentError as exc:
             detail = redact(str(exc), keys)
-            observation = ({"error": f"ValueError: {detail}"} if allowed_tools is None
+            observation = ({"error": f"ValueError: {detail}"} if allowed_tools is None or not fail_on_retrieval_error
                            else {"error": detail, "error_type": "invalid_tool_arguments"})
         except Exception as exc:
             if isinstance(exc, RequestFailure):
                 observation = {"error": redact(str(exc), keys), "error_type": exc.kind}
             else:
                 observation = {"error": redact(f"{type(exc).__name__}: {exc}", keys)}
-            if allowed_tools is not None and action in RETRIEVAL_TOOLS:
+            if allowed_tools is not None and fail_on_retrieval_error and action in RETRIEVAL_TOOLS:
                 attempts = exc.calls if isinstance(exc, RequestFailure) else []
                 cause = observation.get("error_type", type(exc).__name__)
                 detail = f"{action} failed ({cause}): {observation['error']}"
@@ -120,5 +120,6 @@ def conversation_log(context, trace) -> dict:
     result = {"messages": messages, "tools": context.tools, "tool_trace": trace,
               "compactions": context.compactions, "document_scoring": context.document_scoring}
     if context.private_stage_messages:
-        result["private_stage_message_indices"] = context.private_stage_messages
+        key = "shared_stage_message_indices" if context.shared_irac_context else "private_stage_message_indices"
+        result[key] = context.private_stage_messages
     return result

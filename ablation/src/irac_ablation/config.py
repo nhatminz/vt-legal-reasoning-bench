@@ -21,6 +21,9 @@ def _stage_settings(env, stage):
 
 def load_config(env=None) -> E2EConfig:
     env = dict(os.environ if env is None else env)
+    context_mode = env.get("ABLATION_CONTEXT_MODE", "shared")
+    if context_mode not in {"shared", "private"}:
+        raise ValueError("ABLATION_CONTEXT_MODE must be shared or private")
     benchmark = Path(env.get("BENCHMARK_ROOT") or BENCHMARK_ROOT).resolve()
     env["INPUT_JSONL"] = env.get("INPUT_JSONL") or str(benchmark / "e2e/input/e2e_latest.jsonl")
     corpus = benchmark / "e2e/input/vietnamese-legal-corpus"
@@ -46,4 +49,4 @@ def load_config(env=None) -> E2EConfig:
         if options["max_steps"] < MIN_STEPS:
             raise ValueError(f"MAX_STEPS must be at least {MIN_STEPS} for the routed IRAC run")
         options["workers"] = min(options["workers"], integer(env, "GENERATOR_CONCURRENCY", DEFAULT_AGENT_CONCURRENCY))
-    return E2EConfig(run, "irac", corpus, stage_endpoints=endpoints, **options)
+    return E2EConfig(run, "irac", corpus, stage_endpoints=endpoints, ablation_context_mode=context_mode, **options)

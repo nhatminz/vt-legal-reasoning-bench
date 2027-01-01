@@ -26,6 +26,7 @@ from shared.evaluation.storage import (
 from shared.evaluation.workflow import bounded_map, run_log
 from shared.legal_harness.chat import CONCLUSION_TOOLS
 from shared.legal_harness.corpus import CorpusSnapshot
+from shared.legal_harness.context_management import irac_stage_prompt
 from shared.legal_harness.session import CONTEXT_COUNTERS
 from shared.legal_harness.workers import (
     RetrievalPreflightError, agent_identity, preflight_tokenizer, run_worker, start_agent_workers,
@@ -33,7 +34,7 @@ from shared.legal_harness.workers import (
 
 from .agent import run_task
 from .config import E2EConfig
-from .irac import STAGE_TOOLS
+from .irac import RULE_HANDOFF_INSTRUCTION, stage_instruction, stage_tools
 
 @lru_cache
 def strategy_prompt(strategy: str) -> str:
@@ -54,11 +55,20 @@ def strategy_prompt(strategy: str) -> str:
 def _e2e_identity(config: E2EConfig, corpus: CorpusSnapshot) -> dict:
     identity = {"e2e_strategy": config.strategy, **agent_identity(config, corpus, config.run, CONCLUSION_TOOLS)}
     if config.stage_endpoints:
+        mode = config.ablation_context_mode or "private"
+        base = strategy_prompt(config.strategy)
         endpoints = {}
         for stage, endpoint in config.stage_endpoints.items():
             stage_run = replace(config.run, generator=endpoint)
-            resources = agent_identity(replace(config, run=stage_run), corpus, stage_run, STAGE_TOOLS[stage])
+            resources = agent_identity(replace(config, run=stage_run), corpus, stage_run, stage_tools(stage, mode))
+            instruction = stage_instruction(stage, mode)
+            if mode == "private" and stage == "R":
+                instruction += f" {RULE_HANDOFF_INSTRUCTION}"
+            prompt = irac_stage_prompt(base, stage, instruction) if mode == "shared" else (
+                irac_stage_prompt(base, stage) + "\n" + instruction
+            )
             endpoints[stage] = {**endpoint.request_settings(), "concurrency": endpoint.concurrency,
+                                "prompt_sha256": sha256(prompt.encode("utf-8")),
                                 "tools_sha256": resources["tools_sha256"],
                                 "token_count_url": resources["agent_resources"]["token_count_url"]}
         identity["irac_endpoints"] = endpoints
@@ -70,7 +80,9 @@ def _start_workers(stack: ExitStack, config: E2EConfig, identity: dict, skill: s
     endpoints = [config.run.judge, *config.stage_endpoints.values()]
     return start_agent_workers(stack, config, config.run, identity["embedding"]["model"], skill, worker_count,
                                run_task, redaction_keys=tuple(endpoint.api_key for endpoint in endpoints if endpoint),
-                               stage_endpoints=config.stage_endpoints)
+                               stage_endpoints=config.stage_endpoints,
+                               task_kwargs={"ablation_context_mode": config.ablation_context_mode or "private"}
+                               if config.stage_endpoints else None)
 
 
 def _check_output_dir(path: Path) -> None:
@@ -143,8 +155,19 @@ def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) 
         for category, metrics in summary["by_category"].items()
     }
     endpoints = journal.identity.get("irac_endpoints", {})
+    stage_metrics = {}
+    for stage, endpoint in endpoints.items():
+        rows = [row.get("irac_stages", {}).get(stage, {}) for row in harness_rows]
+        fields = ("model_turns", "llm_requests", "tool_calls", "consultation_calls", "repair_calls", "compaction_calls")
+        stage_metrics[stage] = {
+            "model": endpoint["model"],
+            **{key: sum(row.get(key, 0) for row in rows) for key in fields},
+            "token_usage": {key: sum(row.get("token_usage", {}).get(key, 0) for row in rows) for key in TOKEN_FIELDS},
+        }
     return {
         "e2e_strategy": config.strategy,
+        **({"ablation_context_mode": journal.identity["ablation_context_mode"]}
+           if "ablation_context_mode" in journal.identity else {}),
         **({"irac_models": {stage: item["model"] for stage, item in endpoints.items()}} if endpoints else {}),
         "e2e_score": summary["conclusion_score"], "e2e_score_10": summary["conclusion_score_10"],
         "by_category": breakdown,
@@ -157,6 +180,8 @@ def _summary_telemetry(config: E2EConfig, journal: JudgeJournal, summary: dict) 
         },
         "harness": {
             "tool_counts": dict(counts), "tool_calls": sum(counts.values()),
+            **({"irac_stages": stage_metrics,
+                "consultation_calls": sum(row.get("consultation_calls", 0) for row in harness_rows)} if endpoints else {}),
             "llm_steps": sum(row["llm_steps"] for row in harness_rows),
             **{key: sum(row.get(key, 0) for row in harness_rows) for key in CONTEXT_COUNTERS},
             "retrieval_errors": sum(row["retrieval_errors"] for row in harness_rows),
@@ -185,7 +210,9 @@ async def _resolve_models(config: E2EConfig, judge_transport) -> E2EConfig:
 
     async def stage_endpoint(stage, endpoint):
         stage_run = await resolve_contexts(replace(config.run, generator=endpoint, judge=None))
-        return stage, await preflight_tokenizer(config, stage_run.generator, STAGE_TOOLS[stage], stage_run.api_timeout)
+        return stage, await preflight_tokenizer(
+            config, stage_run.generator, stage_tools(stage, config.ablation_context_mode or "private"), stage_run.api_timeout,
+        )
 
     run_config, endpoints = await asyncio.gather(
         resolve_contexts(replace(run_config, generator=None), judge_transport=judge_transport),
@@ -214,6 +241,9 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
             for name in ("corpus", "embedding", "tools_sha256", "agent_resources", "irac_endpoints"):
                 if name in source.identity:
                     extra_identity[name] = source.identity[name]
+    if config.ablation_context_mode is not None:
+        extra_identity["ablation_context_mode"] = (source.identity.get("ablation_context_mode", "private") if source
+                                                   else config.ablation_context_mode)
     protocol = judge_protocol(e2e=True)
     snapshot = make_snapshot(
         run_config, digest, len(samples), selected, source, metric=CMDRS_METRIC,
@@ -234,6 +264,8 @@ async def run(config: E2EConfig, *, judge_transport=None) -> dict:
 
         logger.info("Run start id=%s strategy=%s mode=%s input=%d selected=%d fingerprint=%s",
                     config.run_id, config.strategy, run_config.mode, len(samples), len(selected), snapshot["run_fingerprint"])
+        if "ablation_context_mode" in extra_identity:
+            logger.info("IRAC ablation context mode=%s", extra_identity["ablation_context_mode"])
         log_contexts(run_config, logger)
         try:
             if file_hash(run_config.input_path) != digest:
@@ -278,7 +310,7 @@ async def _execute(config, journal, identity, skill, protocol, summarize, judge_
     secrets = (config.embedding_key, *(endpoint.api_key for endpoint in config.stage_endpoints.values()))
     with ExitStack() as stack:
         pool = _start_workers(stack, config, identity, skill, worker_count) if worker_count else None
-        if pool is not None and config.stage_endpoints:
+        if pool is not None and config.stage_endpoints and config.ablation_context_mode != "shared":
             journal.logger.info("Embedding/FAISS preflight retrieved a corpus document")
         gen_bar = stack.enter_context(tqdm(total=len(targets), initial=len(journal.generations), desc="E2E agent",
                                           position=0, unit="case", dynamic_ncols=True, disable=None)) if pool else None

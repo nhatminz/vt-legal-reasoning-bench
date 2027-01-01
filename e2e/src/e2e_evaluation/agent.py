@@ -77,10 +77,11 @@ def _routed_turn(context, routing, session, trace, step, keys, tools, suffix):
 def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, max_steps: int,
              context_window: int | None, save_reasoning: bool = True, verbosity: int = 0,
              score_max_tokens=DEFAULT_AUXILIARY_TOKENS, compaction_max_tokens=DEFAULT_AUXILIARY_TOKENS,
-             trajectory_root: Path | None = None, sample_id: str | None = None) -> dict:
+             trajectory_root: Path | None = None, sample_id: str | None = None,
+             ablation_context_mode: str = "private") -> dict:
     if not isinstance(facts, str) or not facts.strip():
         raise ValueError("E2E agent requires non-blank facts_clean")
-    routing = IRACRouting(agent) if isinstance(agent, dict) else None
+    routing = IRACRouting(agent, ablation_context_mode) if isinstance(agent, dict) else None
     if routing:
         agent = routing.agents[routing.stage]
     session = ToolSession(database, workspace_root, uuid4().hex, allowed_tools=CONCLUSION_TOOL_NAMES)
@@ -97,23 +98,24 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
     started = time.monotonic()
     status, error, failure_type, answer = "max_steps", "Final step returned a tool call", "model", None
     keys = agent.redaction_keys
+    legacy_repairs = routing is not None and not routing.shared
     for step in range(1, max_steps + 1):
         if verbosity:
             print(f"E2E agent step {step}/{max_steps} | {session.workspace.name}", file=sys.stderr, flush=True)
         steps_left = max_steps - step
         if routing:
             active_tools = routing.tools(steps_left)
-            suffix = () if active_tools else (
-                {"role": "user", "content": f"Hoàn thành riêng bước {routing.stage} theo mục 5 bằng văn bản "
-                                            "không rỗng, dựa trên thông tin đã có trong hội thoại."},
-            )
+            instruction = (FINALIZATION_INSTRUCTION if routing.shared and not steps_left else
+                           f"Hoàn thành riêng bước {routing.stage} theo mục 5 bằng văn bản không rỗng, "
+                           "dựa trên thông tin đã có trong hội thoại.")
+            suffix = () if active_tools else ({"role": "user", "content": instruction},)
         elif not steps_left:
             active_tools = []
             suffix = ({"role": "user", "content": FINALIZATION_INSTRUCTION},)
         else:
             active_tools, suffix = CONCLUSION_TOOLS, ()
         try:
-            if routing:
+            if legacy_repairs:
                 assistant, request = _routed_turn(context, routing, session, trace, step, keys, active_tools, suffix)
             else:
                 assistant, request = context.agent_call(step, tools=active_tools, suffix=suffix)
@@ -130,7 +132,7 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
             break
         if finish in TRUNCATED_FINISH_REASONS:
             status, error = "output_budget_failure", "Agent completion reached the output token budget"
-            if routing:
+            if legacy_repairs:
                 error += " after the concise-response repair"
             break
         if finish not in {"stop", "tool_calls", None}:
@@ -144,25 +146,26 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
                     status, error = "invalid_rule_handoff", f"{detail} after repair"
                     break
                 text = redact(text, keys)
-                if routing and not routing.finish(context, text):
+                if routing and not routing.finish(context, text, step=step):
                     continue
                 status, error, answer = "answered", None, text
             else:
                 status, error = "empty_answer", "Agent returned no final message.content"
-                if routing:
+                if legacy_repairs:
                     error += " after two retries"
             break
         allowed = None
+        if not active_tools and not legacy_repairs:
+            break
         if routing:
             allowed = {tool["function"]["name"] for tool in active_tools}
             names = {call["function"]["name"] for call in tool_calls}
             if CONSULT_TOOL in names and names <= allowed:
                 routing.consult(context, tool_calls, step=step)
                 continue
-        elif not active_tools:
-            break
         try:
-            dispatch_calls(session, tool_calls, step, keys, trace, context, allowed_tools=allowed)
+            dispatch_calls(session, tool_calls, step, keys, trace, context, allowed_tools=allowed,
+                           fail_on_retrieval_error=legacy_repairs)
         except (ContextBudgetError, AuxiliaryModelError, TokenCountError) as exc:
             status, error, failure_type = context_error_status(exc), str(exc), "technical"
             break
@@ -175,12 +178,17 @@ def run_task(facts: str, database, agent, *, skill: str, workspace_root: Path, m
 
     steps = sum(message["role"] == "assistant" for message in context.audit)
     conversation = conversation_log(context, trace)
+    metrics = session_metrics(trace, context, steps, started)
     if routing:
         conversation["irac_consultations"] = routing.consultations
         conversation["irac_handoffs"] = routing.handoffs
+        conversation["irac_transitions"] = routing.transitions
+        conversation["ablation_context_mode"] = routing.context_mode
+        metrics["irac_stages"] = routing.stage_metrics(context, trace)
+        metrics["consultation_calls"] = len(routing.consultations)
     return redact_json({
         "status": status, "failure_type": None if error is None else failure_type, "error": error,
-        "answer": answer, "calls": context.requests, "metrics": session_metrics(trace, context, steps, started),
+        "answer": answer, "calls": context.requests, "metrics": metrics,
         "workspace": session.workspace.relative_to(workspace_root.parent).as_posix(),
         "conversation": conversation,
         **({"trajectory": trajectory.relative_to(workspace_root.parent).as_posix()} if context.has_trajectory else {}),

@@ -170,13 +170,15 @@ def test_compaction_keeps_original_transcript_and_preserves_final_instruction():
     assert context.compactions[0]["before_tokens"] > context.compactions[0]["after_tokens"]
 
 
-def test_r_document_chunk_keeps_source_in_audit_and_private_working_context(tmp_path):
+@pytest.mark.parametrize("shared", [False, True], ids=["private", "shared"])
+def test_r_document_chunk_keeps_source_in_audit_and_uses_only_selected_chunk(tmp_path, shared):
     r_agent = ScriptedChat(lambda *_: chat_message('{"score": 8, "reason": "Có liên quan"}'))
     a_agent = ScriptedChat(lambda *_: pytest.fail("A must not score the document"))
     context = ContextController(r_agent, [{"role": "system", "content": "Hướng dẫn"},
                                 {"role": "user", "content": "Vụ việc"}], TOOLS,
                                 context_window=8192, score_max_tokens=256)
-    context.enter_irac_stage("R", r_agent, "Tìm căn cứ.", context_id="R", handoffs={"I": "Vấn đề"})
+    context.enter_irac_stage("R", r_agent, "Tìm căn cứ.", context_id=None if shared else "R",
+                             handoffs=None if shared else {"I": "Vấn đề"})
     call = tool_call("get_legal_rule", {"rule_id": "law"})
     context.append(chat_message("", call))
     trace = []
@@ -186,15 +188,59 @@ def test_r_document_chunk_keeps_source_in_audit_and_private_working_context(tmp_
     assert record["observation"]["partial_document"] and record["source_observation"]["full_content"] == Corpus.text
     r_tool_message = context.active[-1]
 
-    context.enter_irac_stage("A", a_agent, "Áp dụng.", context_id=2, handoffs={"R": "Bản bàn giao"})
-    assert len(context.active) == 2 and "Bản bàn giao" in context.active[1]["content"]
-    assert not context.selected_chunk_pending
-    context.enter_irac_stage("R", r_agent, "Xác minh thêm.", context_id="R", handoffs={"I": "Vấn đề"})
+    context.enter_irac_stage("A", a_agent, "Áp dụng.", context_id=None if shared else 2,
+                             handoffs=None if shared else {"R": "Bản bàn giao"})
+    if shared:
+        assert context.active[-1] == r_tool_message
+        assert json.loads(context.active[-1]["content"])["full_content"] != Corpus.text
+    else:
+        assert len(context.active) == 2 and "Bản bàn giao" in context.active[1]["content"]
+        assert not context.selected_chunk_pending
+    context.enter_irac_stage("R", r_agent, "Xác minh thêm.", context_id=None if shared else "R",
+                             handoffs=None if shared else {"I": "Vấn đề"})
     assert context.active[-1] == r_tool_message and context.selected_chunk_pending
     audit = conversation_log(context, trace)
-    indices = audit["private_stage_message_indices"]["R"]
+    indices = audit["shared_stage_message_indices" if shared else "private_stage_message_indices"]["R"]
     assert audit["messages"][indices[-1]] == r_tool_message
     assert audit["tool_trace"][0]["source_observation"]["full_content"] == Corpus.text
+
+
+def test_shared_stage_uses_destination_budget_and_filters_cross_model_reasoning():
+    def respond(payload, _):
+        messages = payload["messages"]
+        assert "hidden reasoning" not in json.dumps(messages)
+        if messages[0]["content"].startswith("Summarize"):
+            assert "verbatim legal passages" in messages[0]["content"]
+            return chat_message("Điều 7. Văn bản đang có hiệu lực.")
+        assert messages[1]["content"] == "Tình tiết gốc"
+        assert "Điều 7. Văn bản đang có hiệu lực." in messages[2]["content"]
+        assert payload["max_tokens"] == 768
+        return chat_message("Áp dụng quy định.")
+
+    r_agent = ScriptedChat(lambda *_: pytest.fail("R has already finished"), window=16384)
+    same_model = ScriptedChat(lambda *_: pytest.fail("this model is used for context switching only"), window=16384)
+    a_agent = ScriptedChat(respond, window=4096)
+    a_agent.model, a_agent.max_tokens = "application-model", 768
+    messages = [{"role": "system", "content": "Hướng dẫn"}, {"role": "user", "content": "Tình tiết gốc"}]
+    context = ContextController(r_agent, messages, TOOLS, context_window=16384, compaction_max_tokens=256)
+    context.enter_irac_stage("R", r_agent, "Tìm căn cứ.")
+    call = tool_call("get_legal_rule", {"rule_id": "7"})
+    context.append(chat_message("", call))
+    observation = {"rule_id": "7", "full_content": "Điều 7.\n" + "Relevant legal basis.\n" * 450}
+    context.append_tool_result("get_legal_rule", observation)
+    context.append(chat_message("Đã đọc."))
+
+    context.enter_irac_stage("A", same_model, "Áp dụng.")
+    assert "hidden reasoning" in json.dumps(same_model.wire_messages(context.active))
+    context.enter_irac_stage("A", a_agent, "Áp dụng.")
+    assert json.loads(context.active[3]["content"]) == observation
+    assert not context.compactions
+    response, request = context.agent_call(3, tools=[])
+    assert response["content"] == "Áp dụng quy định." and request["model"] == a_agent.model
+    assert context.compactions[0]["irac_stage"] == "A"
+    assert context.compactions[0]["before_tokens"] > context.compactions[0]["after_tokens"]
+    assert json.loads(context.audit[3]["content"]) == observation
+    assert context.audit[2]["reasoning_content"] == "hidden reasoning"
 
 
 @pytest.mark.parametrize("exhausted", [False, True])
